@@ -512,6 +512,10 @@
       "SSD_SHM_NAME": "engine_settings.shm_name",
       "SSD_TARGET_MODEL": "engine_settings.target_model",
       "SSD_VERIFY_CAUSAL_CHECK": "engine_settings.verify_causal_check",
+      "JETSPEC_AR_VERIFY_DEVICE": "engine_settings.ar_verify_device",
+      "JETSPEC_VERIFY_W1_TRTLLM_DECODE": "engine_settings.verify_w1_trtllm_decode",
+      "JETSPEC_TARGET_W1_GEMV": "engine_settings.target_w1_gemv",
+      "JETSPEC_TARGET_W1_PDL": "engine_settings.target_w1_pdl",
       "SSD_VERIFY_DEVICE": "engine_settings.ssd_verify_device",
       "SSD_VERIFY_MASK_CACHE": "engine_settings.verify_mask_cache",
       "SSD_VERIFY_PLAN_CACHE": "engine_settings.verify_plan_cache",
@@ -2127,6 +2131,50 @@
         ],
         "reader": "serve",
         "note": ""
+      },
+      "JETSPEC_VERIFY_W1_TRTLLM_DECODE": {
+        "name": "JETSPEC_VERIFY_W1_TRTLLM_DECODE",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": "Native width-one decode attention"
+      },
+      "JETSPEC_TARGET_W1_GEMV": {
+        "name": "JETSPEC_TARGET_W1_GEMV",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": "Width-one QKV and output projections"
+      },
+      "JETSPEC_TARGET_W1_PDL": {
+        "name": "JETSPEC_TARGET_W1_PDL",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": "Width-one layer PDL capture"
+      },
+      "JETSPEC_AR_VERIFY_DEVICE": {
+        "name": "JETSPEC_AR_VERIFY_DEVICE",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": "Dense single-request graphed AR uses width-one target verify"
       },
       "SSD_VERIFY_DEVICE": {
         "name": "SSD_VERIFY_DEVICE",

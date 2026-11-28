@@ -43,7 +43,12 @@ class AutoRegressiveStep(InferenceStep):
         timing = getattr(self.model_runner, '_anatomy_lite', None)
         if timing is not None and not is_prefill:
             timing.mark(5)
-        token_ids = self.model_runner.call("run", seqs, is_prefill)
+        if (not is_prefill and getattr(self.model_runner, "_ar_verify_device", False)
+                and len(seqs) == 1 and seqs[0].temperature == 0
+                and len(seqs[0]) == seqs[0].num_cached_tokens + 1):
+            token_ids = self.model_runner.call("run_ar_verify_device", seqs[0])
+        else:
+            token_ids = self.model_runner.call("run", seqs, is_prefill)
         if timing is not None and not is_prefill:
             timing.mark(6)
 

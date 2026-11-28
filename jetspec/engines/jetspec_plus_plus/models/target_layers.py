@@ -482,6 +482,40 @@ class DecoderLayer(nn.Module):
             return self.mlp.down_proj(silu_mul(self.mlp.gate_up_proj(hidden))), residual
         return self.mlp(hidden), residual
 
+    def _forward_w1_pdl(self, positions, hidden, residual=None, *, prefill=False, verify=False, taps=None):
+        from flashinfer.activation import silu_and_mul
+        from flashinfer.gemm import tgv_gemm_sm100
+        from jetspec.engines.jetspec_plus_plus.kernels.qwen3_8b.verify_layer8b import qkv_glue
+        from jetspec.engines.jetspec_plus_plus.models.context import get_context
+
+        # Keep the normal rounding order without the FlashInfer CuTe/TVM-FFI norm compiler.
+        if residual is None:
+            residual = hidden
+            hidden = self.input_layernorm(hidden)
+        else:
+            hidden, residual = self.input_layernorm(hidden, residual)
+            if taps is not None:
+                taps.append(residual)
+
+        mixer = self.self_attn
+        attn = mixer.attn
+        state = get_context()
+        batch_size, rows = state.context_lens.shape[0], hidden.shape[0]
+        q = qkv_glue(
+            mixer.qkv_proj(hidden), positions, mixer.rotary_emb.cos_sin_cache,
+            mixer.q_norm.weight, mixer.k_norm.weight, mixer.q_norm.eps, mixer.k_norm.eps,
+            attn.k_cache, attn.v_cache, state.slot_mapping,
+            mixer.num_heads, mixer.num_kv_heads, mixer.head_dim, pdl=True)
+        decode = attn.flashinfer_graph_wrappers[batch_size, rows]
+        mixed = decode.run(q.view(rows, mixer.num_heads, mixer.head_dim), (attn.k_cache, attn.v_cache), pdl=True)
+        hidden = mixer.o_proj(mixed.reshape(rows, mixer.q_size))
+        hidden, residual = self.post_attention_layernorm(hidden, residual)
+
+        gate_up, down = self.mlp.gate_up_proj, self.mlp.down_proj
+        hidden = tgv_gemm_sm100(hidden, gate_up.weight.T, gate_up.bias, pdl=True)
+        hidden = silu_and_mul(hidden, enable_pdl=True)
+        return tgv_gemm_sm100(hidden, down.weight.T, down.bias, pdl=True), residual
+
     def _norm27b_forward(self, x, cos, sin, prefill, verify, *, taps=None):
         """verify_cut_norm27b: the explicit-residual layer with add+norm launches.
 

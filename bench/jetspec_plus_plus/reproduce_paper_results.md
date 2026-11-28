@@ -20,6 +20,15 @@ python bench/jetspec_plus_plus/reproduce_paper_results.py --model qwen3.8-27b --
   --host-values /path/to/host-27b.json --devices 0,1 --output-dir /path/to/table3-27b
 ```
 
+The 8B host-file-only example runs AR on the width-one device graph with the causal FlashInfer wrapper and ordinary projections. On a B200 pair, select native decode, GEMV and PDL with:
+
+```sh
+python bench/jetspec_plus_plus/reproduce_paper_results.py --model qwen3-8b --arms AR --hardware b200-pair \
+  --host-values /path/to/host-8b.json --devices 0,1 --output-dir /path/to/ar-b200
+```
+
+Use `--hardware gb200-pair` on GB200.
+
 `--devices` counts from the first card that a scheduler grants through `CUDA_VISIBLE_DEVICES`, as the serving entry does. Without a scheduler, it names the cards as `nvidia-smi` numbers them.
 
 Run the models in separate output directories. The command writes launch plans and tables in JSON and CSV, and prints the table in the paper's column order and rounding. It refuses to overwrite completed reads, so choose a fresh output directory for a new measurement.
@@ -77,10 +86,11 @@ for example with `hf download REPOSITORY --revision REVISION --local-dir DIRECTO
 - Tau includes all retained rounds. Throughput, round, verify, hit and conditional tau omit each request's first decode round. Beyond verify is the mean round time minus the mean device-timer verify time.
 - The 8B JetSpec++ arm selects the `reference` preset in `jetspec/engines/jetspec_plus_plus/config/engine.json`. The 27B arm selects `fast-sm100` with host staging (`JETSPEC_VERIFY_STAGE_HOST=1`).
 - DSpark and JetSpec++ both use N=1 device verify. The default and sm100 8B plans use fused device staging. The 27B speculative plans leave fused device staging off.
-- Select an explicit A100 hardware profile with `--hardware` to use the measured 8B staging defaults. DS, DS-TP2 and the JetSpec++ reference use early pinned-host blob staging with plan reuse and lean planning. DS and JetSpec++ also write proposals directly into the graph input.
+- Select an explicit A100 hardware profile with `--hardware` to use the measured 8B staging defaults. DS, DS-TP2 and the JetSpec++ reference use early pinned-host blob staging with plan reuse and lean planning. DS and JetSpec++ also write proposals directly into the graph input. Width-one AR uses fused device staging.
 - For 8B, every arm, including AR, runs the target model's own kernels. The 27B arms replay the upstream sealed recipes.
 - Every read validates its resolved verifier and staging settings (`paper/protocol.py`).
 - Per-round timing (anatomy lite) is on in every arm.
+- On B200, a separate check used the first sealed 8B GSM8K group to compare legacy graphed AR, width-one AR verification, and DSpark. It checked AR output tokens and measured graph replay through acceptance and commit for the device verify paths.
 - The verify column shows the mean device time for the target forward pass plus acceptance across steady rounds when device samples are available. Proposal staging precedes the timer. The commit tail, which includes JetSpec++ outcome packing and submission, is reported separately as `target_verify_commit_tail_ms_p50`.
 - In a 27B check on A100, enabling the optional DSpark draft kernels changed draft numerics and moved round boundaries. Tokens could then differ at near ties of the target. With the draft kernels off, the DSpark verify path matched the earlier release on the checked prompts.
 - Compare tokens of two trees on one compiler cache. Each cache tunes its own Triton kernels, so separate caches can flip near-tie tokens.

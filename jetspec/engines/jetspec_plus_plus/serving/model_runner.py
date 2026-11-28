@@ -544,12 +544,13 @@ class RunnerModelSetup:
 
         verify_device = setting(self, 'engine.engine_settings.jetspec_verify_device', '0') == "1"
         ssd_verify_device = setting(self, 'engine.engine_settings.ssd_verify_device', '0') == "1"
-        if (not self.enforce_eager and not self.is_draft
-                and (self.config.jetspec or (ssd_verify_device and self.config.jetspec_taps))
-                and (ATTENTION_BACKEND == "flashinfer" or
-                     ((verify_device or ssd_verify_device) and ATTENTION_BACKEND in {"sdpa", "triton"}))
-                and (setting(self, 'engine.engine_settings.perseq', '0') == "1" or verify_device
-                     or ssd_verify_device)):
+        if (self._ar_verify_device or
+                (not self.enforce_eager and not self.is_draft
+                 and (self.config.jetspec or (ssd_verify_device and self.config.jetspec_taps))
+                 and (ATTENTION_BACKEND == "flashinfer" or
+                      ((verify_device or ssd_verify_device) and ATTENTION_BACKEND in {"sdpa", "triton"}))
+                 and (setting(self, 'engine.engine_settings.perseq', '0') == "1" or verify_device
+                      or ssd_verify_device))):
             set_verification(True)
             self._capture_target_graphs()
             set_verification(False)
@@ -1322,6 +1323,7 @@ class ModelRunner(
         self._verify_stage_device_enabled = (
             not is_draft and not has_state(self)
             and setting(self, 'engine.engine_settings.verify_stage_device', '0') == "1")
+        self._ar_verify_device = setting(self, 'engine.engine_settings.ar_verify_device', '0') == "1"
         self._verify_stage_host_enabled = setting(self, 'engine.engine_settings.verify_stage_host', '0') == "1"
         self._verify_stage_early_enabled = setting(self, 'engine.engine_settings.verify_stage_early', '0') == "1"
         self._verify_plan_reuse_enabled = setting(self, 'engine.engine_settings.verify_plan_reuse', '0') == "1"
@@ -1383,12 +1385,21 @@ class ModelRunner(
         if not is_draft:
             major, minor = torch.cuda.get_device_capability(self.device)
             architecture = f'sm{major}{minor}'
+            for knob in ('verify_w1_trtllm_decode', 'target_w1_gemv', 'target_w1_pdl'):
+                if (setting(self, 'engine.engine_settings.' + knob, '0') == '1'
+                        and (architecture != 'sm100' or self.hf_config.torch_dtype != torch.bfloat16)):
+                    raise ValueError(f'{knob} requires SM100 hardware and a bf16 target')
             qualifications = tuple(name for name in ('hybrid_verify_triton', 'hybrid_verify_flashinfer')
                                    if setting(self, 'engine.engine_settings.' + name, '0') == '1')
             bind_attention_backend(select_attention_backend(
                 self.model_spec.attention, self.model_spec.has_state, architecture,
                 requested=ATTENTION_BACKEND, qualifications=qualifications,
                 reference=self.engine.kind == 'reference'))
+        if self._ar_verify_device and (
+                self.enforce_eager or self.is_draft or config.speculate or config.jetspec_taps
+                or config.max_num_seqs != 1 or self.num_tp_gpus != 1 or has_state(self)
+                or ATTENTION_BACKEND != "flashinfer"):
+            raise ValueError("JETSPEC_AR_VERIFY_DEVICE=1 requires dense N=1 TP1 graphed AR with FlashInfer")
         jetspec_target = bool(config.jetspec and not is_draft)
         flashinfer_dtype_supported = self.hf_config.torch_dtype in {
             torch.float16,
@@ -1593,7 +1604,11 @@ class ModelRunner(
             print(f"[PROFILE target_run] prepare_decode={(_r1-_r0)*1000:.2f}ms run_model={(_r2-_r1)*1000:.2f}ms eagle={self.config.use_eagle} n_ids={input_ids.shape[0]}", flush=True)
 
         if last_only:
-            token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
+            selected = self.sampler(logits, temperatures) if self.rank == 0 else None
+            # Seed the next mixed replay with the token already selected on device.
+            if self._ar_verify_device and len(seqs) == 1 and seqs[0].temperature == 0:
+                seqs[0]._ar_verify_anchor = selected
+            token_ids = selected.tolist() if selected is not None else None
             reset_context()
             if conditioning is not None:
                 return (token_ids, conditioning, logits) if draft_return_logits else (token_ids, conditioning)

@@ -291,7 +291,14 @@ class LLMEngine:
         if hard:
             os._exit(0)
 
+    @staticmethod
+    def _validate_width_one_ar_sampling(sampling_params: SamplingParams):
+        if sampling_params.temperature > 0:
+            raise ValueError("Width-one device AR requires greedy decoding (temperature=0)")
+
     def add_request(self, prompt: str | list[int], sampling_params: SamplingParams):
+        if self.model_runner._ar_verify_device:
+            self._validate_width_one_ar_sampling(sampling_params)
         if (self.blockhead_checkpoint_dir or self.sync_drafter_checkpoint_dir or self.config.jetspec) and (
             sampling_params.draft_temperature not in (None, 0)
         ):
@@ -587,6 +594,12 @@ class LLMEngine:
         use_tqdm: bool = True,
         stream_callback=None,
     ) -> list[str]:
+        if not isinstance(sampling_params, list):
+            sampling_params = [sampling_params] * len(prompts)
+        if self.model_runner._ar_verify_device:
+            for _, sp in zip(prompts, sampling_params):
+                self._validate_width_one_ar_sampling(sp)
+
         self._completed_jetspec_taps.clear()
         for k in METRICS:
             METRICS[k] = ({} if k == "jetspec_split_draft_ms_by_rank" else
@@ -595,8 +608,6 @@ class LLMEngine:
         if use_tqdm:
             pbar = tqdm(total=len(prompts),
                         desc="Generating", dynamic_ncols=True)
-        if not isinstance(sampling_params, list):
-            sampling_params = [sampling_params] * len(prompts)
         for prompt, sp in zip(prompts, sampling_params):
             self.add_request(prompt, sp)
 

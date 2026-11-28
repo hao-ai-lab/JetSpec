@@ -212,7 +212,8 @@ class TargetRunner(ModelRunner):
         batches = (graph_capture_buckets(self, verify=True) if stateful
                    else list(range(1, max_bs + 1)))
         max_bs = max(batches)
-        width = self.config.speculate_k + 1
+        ar_verify = getattr(self, "_ar_verify_device", False)
+        width = 1 if ar_verify else self.config.speculate_k + 1
         rows = max_bs * width
         # The JetSpec pair and the block head verify through the same N=1 device round.
         device_verify = self._jetspec_verify_device or self._ssd_verify_device
@@ -281,7 +282,22 @@ class TargetRunner(ModelRunner):
         if (setting(self, 'engine.engine_settings.jetspec_verify_device', '0') == "1"
                 or setting(self, 'engine.engine_settings.ssd_verify_device', '0') == "1"):
             shapes.extend(((1, 1), (1, 0)))
+        elif ar_verify:
+            shapes.append((1, 0))
         from jetspec.engines.jetspec_plus_plus.models.target_w4a8 import report_target_w4a8, warm_target_w4a8
+        from jetspec.engines.jetspec_plus_plus.verify.width_one import WidthOneDecode, capture_target_w1_layer
+        gemv = setting(self, 'engine.engine_settings.target_w1_gemv', '0') == '1'
+        pdl = setting(self, 'engine.engine_settings.target_w1_pdl', '0') == '1'
+        native_decode = setting(self, 'engine.engine_settings.verify_w1_trtllm_decode', '0') == '1'
+        if native_decode:
+            spec = self.model_spec.attention
+            geometry = (*self._flashinfer_attention_heads(), self.hf_config.head_dim)
+            if (ATTENTION_BACKEND != 'flashinfer' or stateful or self.num_tp_gpus != 1
+                    or (spec.q_heads, spec.kv_heads, spec.head_dim) != geometry
+                    or getattr(self.hf_config, 'use_sliding_window', False)):
+                raise ValueError('verify_w1_trtllm_decode requires dense TP1 FlashInfer attention '
+                                 'matching the configured head geometry')
+        self._jetspec_w1_decode = None
         warm_target_w4a8(self.model, [full * width + bs - full for bs, full in shapes])
         for bs, full in shapes:
                 count = full * width + bs - full
@@ -302,7 +318,12 @@ class TargetRunner(ModelRunner):
                 # stands in for the capture and the masked one comes back after.
                 masked = (self.flashinfer_graph_wrappers.get((bs, count))
                           if ATTENTION_BACKEND == "flashinfer" else None)
-                if ATTENTION_BACKEND == "flashinfer":
+                if native_decode and count == 1:
+                    self._jetspec_w1_decode = WidthOneDecode(
+                        self.flashinfer_attention_workspace, gv["block_tables"][:bs],
+                        gv["context_lens"][:bs], self.config.max_model_len, self.hf_config.head_dim)
+                    self.flashinfer_graph_wrappers[bs, count] = self._jetspec_w1_decode
+                elif ATTENTION_BACKEND == "flashinfer":
                     causal = self.get_flashinfer_graph_wrapper(bs, count, causal_only=True)
                     self.flashinfer_graph_wrappers[bs, count] = causal
                     self.plan_flashinfer_paged_attention(gv["context_lens"][:bs],
@@ -320,16 +341,17 @@ class TargetRunner(ModelRunner):
                                else None)
                     if tap_out is not None:
                         state_options = dict(state_options, tap_out=tap_out)
-                    model_forward(gv["input_ids"][:count], gv["positions"][:count], **state_options)
-                    graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(graph, pool=pool):
-                        result = model_forward(gv["input_ids"][:count], gv["positions"][:count], **state_options)
-                        if self.config.jetspec_taps:
-                            gv["outputs"][:count].copy_(result[0])
-                            if result[1] is not tap_out:
-                                gv["taps"][:count].copy_(result[1])
-                        else:
-                            gv["outputs"][:count].copy_(result)
+                    with capture_target_w1_layer(self.model, count, gemv, pdl=pdl, native_decode=native_decode):
+                        model_forward(gv["input_ids"][:count], gv["positions"][:count], **state_options)
+                        graph = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(graph, pool=pool):
+                            result = model_forward(gv["input_ids"][:count], gv["positions"][:count], **state_options)
+                            if self.config.jetspec_taps:
+                                gv["outputs"][:count].copy_(result[0])
+                                if result[1] is not tap_out:
+                                    gv["taps"][:count].copy_(result[1])
+                            else:
+                                gv["outputs"][:count].copy_(result)
                 finally:
                     # The stand-in lives only for the capture: a later (bs, rows) lookup must
                     # never reach, and replan, the wrapper this graph captured.
@@ -350,10 +372,10 @@ class TargetRunner(ModelRunner):
             for query_width in (1, width):
                 self._guard_verify_plan_reuse(
                     self.get_flashinfer_graph_wrapper(1, query_width, causal_only=True))
-        if (setting(self, 'engine.engine_settings.jetspec_verify_device', '0') == "1"
+        if (ar_verify or setting(self, 'engine.engine_settings.jetspec_verify_device', '0') == "1"
                 or setting(self, 'engine.engine_settings.ssd_verify_device', '0') == "1"):
             self._jetspec_n1_plan_host = {}
-            for query_width in (1, width):
+            for query_width in ((1,) if ar_verify else (1, width)):
                 self._jetspec_n1_plan_host[query_width] = dict(
                     qo_indptr=torch.tensor([0, query_width], dtype=torch.int32,
                                            device="cpu", pin_memory=True),
@@ -381,6 +403,9 @@ class TargetRunner(ModelRunner):
                         static_kv_indptr=plan_host["kv_indptr"],
                         static_kv_last_page_len=plan_host["kv_last_page_len"],
                         causal_only=True)
+        if ar_verify:
+            self._ar_verify_host_token = torch.empty(1, dtype=torch.int64, device="cpu", pin_memory=True)
+            self._ar_verify_commit = torch.cuda.Event(enable_timing=False)
         if ((setting(self, 'engine.engine_settings.verify_stage_host', '0') == "1" or
              setting(self, 'engine.engine_settings.verify_stage_early', '0') == "1")
                 and device_verify):
@@ -518,9 +543,9 @@ class TargetRunner(ModelRunner):
                        else setting(self, 'engine.engine_settings.verify_stage_early', '0') == "1")
         stage_host = (self._verify_stage_host_enabled if hasattr(self, "_verify_stage_host_enabled")
                       else setting(self, 'engine.engine_settings.verify_stage_host', '0') == "1")
-        if (self.is_draft or not (self.config.jetspec and
-                                  verify_device)
-                and not (self.config.jetspec_taps and ssd_verify_device)):
+        ar_verify = getattr(self, "_ar_verify_device", False) and not full
+        if (self.is_draft or not (self.config.jetspec and verify_device)
+                and not (self.config.jetspec_taps and ssd_verify_device) and not ar_verify):
             raise ValueError("device mixed verify requires the JetSpec target and its knob")
         width = self.config.speculate_k + 1 if full else 1
         if proposals is None:
@@ -558,7 +583,8 @@ class TargetRunner(ModelRunner):
             self._jetspec_prepared = None
         direct = (getattr(self, "_verify_input_direct_enabled", False) and
                   proposals.data_ptr() == gv["input_ids"].data_ptr())
-        if not (early and direct):
+        native_decode = width == 1 and getattr(self, "_jetspec_w1_decode", None) is not None
+        if not native_decode and not (early and direct):
             if getattr(self, "_verify_plan_lean_enabled", False):
                 plan_host["np"]["context_lens"][0] = kv_len
                 plan_host["np"]["kv_indptr"][1] = pages
@@ -630,7 +656,7 @@ class TargetRunner(ModelRunner):
                         cu_seqlens_q=gv["cu_seqlens_q"][:2], max_seqlen_q=width)
         try:
             plan_started = time.perf_counter()
-            if ATTENTION_BACKEND == "flashinfer" and not early:
+            if ATTENTION_BACKEND == "flashinfer" and not early and not native_decode:
                 if getattr(self, "_verify_plan_reuse_enabled", False):
                     self._plan_jetspec_n1(
                         width, pages, tuple(seq.block_table[:pages]), plan_host, gv)
@@ -663,6 +689,25 @@ class TargetRunner(ModelRunner):
             return logits, (gv["taps"][:width] if "taps" in gv else None), site_ms
         finally:
             reset_context()
+
+    @torch.inference_mode()
+    def run_ar_verify_device(self, seq: Sequence) -> list[int]:
+        proposal = seq._ar_verify_anchor
+        logits, _, _ = self.run_jetspec_mixed_device(seq, proposal, full=False)
+        timing = getattr(self, "_anatomy_lite", None)
+        if timing is not None:
+            timing.verify_accept_begin()
+        _, recovery = greedy_accept_device(logits[None], proposal[None])
+        if timing is not None:
+            timing.verify_accept_end()
+        seq._ar_verify_anchor = recovery
+        self._ar_verify_host_token.copy_(recovery, non_blocking=True)
+        commit_event = timing.verify_commit() if timing is not None else None
+        if commit_event is None:
+            commit_event = self._ar_verify_commit
+            commit_event.record()
+        commit_event.synchronize()
+        return self._ar_verify_host_token.tolist()
 
     @torch.inference_mode()
     def run_jetspec_mixed(self, seqs: list[Sequence]):

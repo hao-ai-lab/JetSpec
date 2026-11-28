@@ -2043,12 +2043,27 @@ def apply_knob_overrides(environment, knobs, *, resolved_config=None):
         environment[name] = value
 
 
+def validate_width_one_launch(environment, args, method, *, hybrid_target):
+    from jetspec.engines.jetspec_plus_plus.runtime.env import WIDTH_ONE_KNOBS, validate_environment
+    requested = [name for name in WIDTH_ONE_KNOBS if environment.get(name) == '1']
+    if not requested:
+        return
+    if (method not in ('ar', 'jetspecpp') or hybrid_target or args.placement == 'tp2'
+            or (method == 'ar' and args.temperature != 0)):
+        raise ValueError(f'{", ".join(requested)} requires dense TP1 width-one device verification '
+                         'on greedy AR or JetSpec++')
+    validate_environment(environment, jetspec=method == 'jetspecpp', max_num_seqs=args.batch,
+                         resolve_only=args.resolve_only, regime=args.regime)
+
+
 def validate_verify_stage_device(environment, args, method, *, hybrid_target):
     if environment.get('JETSPEC_VERIFY_STAGE_DEVICE') != '1':
         return
-    routes = {'blockhead': 'SSD_VERIFY_DEVICE', 'jetspecpp': 'JETSPEC_VERIFY_DEVICE'}
+    routes = {'ar': 'JETSPEC_AR_VERIFY_DEVICE', 'blockhead': 'SSD_VERIFY_DEVICE',
+              'jetspecpp': 'JETSPEC_VERIFY_DEVICE'}
     if (hybrid_target or args.regime != 'graphed' or args.batch != 1
             or environment.get(routes.get(method)) != '1'
+            or (method == 'ar' and args.temperature != 0)
             or any(environment.get(key) == '1' for key in ('JETSPEC_VERIFY_STAGE_HOST',
                                                            'JETSPEC_VERIFY_STAGE_EARLY',
                                                            'JETSPEC_VERIFY_REFERENCE'))):
@@ -3248,6 +3263,7 @@ def _main(args, *, resident=None):
             paths["blockhead"], forced=forced_max_model_len(recipe, args))
         apply_cache_capacity(environment, method, max_model_len)
         hybrid_target = json.loads((paths["target"] / "config.json").read_text()).get("model_type") == "qwen3_5"
+        validate_width_one_launch(environment, args, method, hybrid_target=hybrid_target)
         validate_verify_stage_device(environment, args, method, hybrid_target=hybrid_target)
         generic = (paths["target"] if hybrid_target and method in ("ar", "blockhead")
                    else paths["draft"] if method in ("ssd", "spec_sync", "eagle3")

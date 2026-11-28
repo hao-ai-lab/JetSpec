@@ -233,6 +233,9 @@ def inert_requirements(environ, *, jetspec=True):
             yield rule
 
 
+WIDTH_ONE_KNOBS = ('JETSPEC_VERIFY_W1_TRTLLM_DECODE', 'JETSPEC_TARGET_W1_GEMV', 'JETSPEC_TARGET_W1_PDL')
+
+
 def validate_environment(environ=None, *, jetspec=True, max_num_seqs=1, warn=print,
                          recipe_name=None, resolve_only=False, regime=None):
     """Refuse an environment that would serve something other than what it spells.
@@ -246,6 +249,26 @@ def validate_environment(environ=None, *, jetspec=True, max_num_seqs=1, warn=pri
     environ = {} if environ is None else environ
     refuse_retired(environ)
     problems = []
+    # Block-head verification always submits the full proposal, even at N=1.
+    width_one_device = (environ.get('JETSPEC_VERIFY_DEVICE') == '1' if jetspec else
+                        environ.get('JETSPEC_AR_VERIFY_DEVICE') == '1' and
+                        not environ.get('JETSPEC_BLOCKHEAD') and not environ.get('JETSPEC_SYNC_DRAFTER'))
+    for knob in WIDTH_ONE_KNOBS:
+        if environ.get(knob) == '1':
+            if not width_one_device or max_num_seqs != 1 or regime == 'eager':
+                problems.append(f'{knob} requires the graphed N=1 width-one device route')
+            if environ.get('JETSPEC_VERIFY_CUT_PERSIST8B', '0') != '0':
+                problems.append(f'{knob} conflicts with JETSPEC_VERIFY_CUT_PERSIST8B')
+            if environ.get('SSD_CUDA_ARCH', '10.0') != '10.0':
+                problems.append(f'{knob} requires SM100 hardware')
+            if (environ.get('JETSPEC_TARGET_DTYPE', 'bf16') != 'bf16'
+                    or environ.get('JETSPEC_PRECISION_TARGET', 'bf16') != 'bf16'):
+                problems.append(f'{knob} requires bf16 target dtype and precision')
+    if environ.get('JETSPEC_TARGET_W1_PDL') == '1' and environ.get('TORCHDYNAMO_DISABLE') == '1':
+        problems.append('JETSPEC_TARGET_W1_PDL conflicts with graphed_ar_disable_dynamo (TORCHDYNAMO_DISABLE=1)')
+    if environ.get('JETSPEC_TARGET_W1_PDL') == '1' and (
+            environ.get('JETSPEC_TARGET_W1_GEMV') != '1' or environ.get('JETSPEC_VERIFY_W1_TRTLLM_DECODE') != '1'):
+        problems.append('JETSPEC_TARGET_W1_PDL requires JETSPEC_TARGET_W1_GEMV and JETSPEC_VERIFY_W1_TRTLLM_DECODE')
     from jetspec.engines.jetspec_plus_plus.runtime.profile import assert_uncut
     from jetspec.engines.jetspec_plus_plus.draft.block_geometry import block_width
     width = block_width(environ)

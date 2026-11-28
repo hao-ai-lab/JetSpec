@@ -34,7 +34,7 @@ ARMS = {
 # Table 3 tuning by model and arm. The hybrid arms replay the upstream presets.
 TUNING = {
     '8b': {
-        'AR': ('target_forward', 'cuda_arch'),
+        'AR': ('target_forward', 'cuda_arch', 'ar_device', 'ar_embedgather', 'ar_width_one'),
         'DS': ('target_forward', 'cuda_arch', 'ds_draft', 'staging', 'taps', 'verify_cuts'),
         'DS-TP2': ('target_forward', 'cuda_arch', 'ds_draft', 'staging', 'taps', 'verify_cuts'),
         'JetSpec++': ('cuda_arch', 'reference', 'staging', 'taps', 'verify_cuts'),
@@ -45,6 +45,9 @@ TUNING = {
         'JetSpec++': ('j3r3',),
     },
 }
+WIDTH_ONE_AR = dict(JETSPEC_VERIFY_W1_TRTLLM_DECODE='1', JETSPEC_TARGET_W1_GEMV='1',
+                    JETSPEC_TARGET_W1_PDL='1')
+AR_DEVICE = dict(JETSPEC_AR_VERIFY_DEVICE='1', JETSPEC_VERIFY_STAGE_DEVICE='1')
 EOS_IDS = {'8b': {151643, 151645}, '27b': {248044, 248046}}
 # The speculative arms share the N=1 device verifier.
 VERIFY_STAGING_OFF = dict.fromkeys((
@@ -92,6 +95,8 @@ def placement_settings(job):
 def baseline_settings(job):
     """The engine settings a tuned baseline adds to its sealed recipe."""
     groups = tuning(job)
+    if 'ar_device' in groups:
+        return AR_DEVICE.copy()
     if 'ds_draft' not in groups:
         return {}
     return {VERIFY_DEVICE[job['arm']]: '1', **DS_DRAFT_KERNELS, **REFERENCE_STAGING,
@@ -131,6 +136,9 @@ def verify_cut_settings(job):
     validate_verify_cut_selection(job['model'], (job['arm'],), cuts)
     if cuts and 'verify_cuts' not in groups:
         raise ValueError('shared verify cuts require an 8B speculative arm')
+    if 'ar_embedgather' in groups:
+        # The width-one graph runs target verify and has no taps to fold.
+        return {VERIFY_CUTS['embedgather']: '1'}
     return {VERIFY_CUTS[cut]: '1' for cut in cuts}
 
 
@@ -174,6 +182,9 @@ def read_record(job, output, cache_root, *, cpu_pin='auto', hardware=None):
     engine_settings = {**baseline_settings(job), **cut_settings,
                        **verify_staging_overrides(job, cuda_arch),
                        **completed_taps_settings(job)}
+    if ('ar_width_one' in groups and cuda_arch == '10.0'
+            and engine_settings.get('JETSPEC_AR_VERIFY_DEVICE') == '1'):
+        engine_settings.update(WIDTH_ONE_AR)
     overrides += [f'engine.engine_settings.{setting_field(name)}={json.dumps(value)}'
                   for name, value in engine_settings.items()]
     if hardware is not None:
@@ -428,7 +439,11 @@ def validate_read_settings(campaign, job, record, *, cuda_arch=None):
         raise ReadSettingsMismatch(f"campaign SSD_CUDA_ARCH={env.get('SSD_CUDA_ARCH')!r}, "
                                    f"plan selects {expected_arch!r}")
     names = set(baseline_settings(job)) | completed_taps_settings(job).keys()
-    if job['arm'] == 'JetSpec++':
+    if 'ar_width_one' in tuning(job):
+        names.update(WIDTH_ONE_AR)
+    if job['arm'] == 'AR':
+        names.add('JETSPEC_AR_VERIFY_DEVICE')
+    elif job['arm'] == 'JetSpec++':
         names.update(REFERENCE_STAGING)
     if job['arm'] in VERIFY_DEVICE and 'staging' not in tuning(job):
         names.update((*REFERENCE_STAGING, VERIFY_DEVICE[job['arm']], 'SSD_ATTENTION_BACKEND'))
