@@ -15,6 +15,9 @@ import os
 from jetspec.engines.jetspec_plus_plus.runtime._optional import flashinfer
 from jetspec.engines.jetspec_plus_plus.runtime.config import Config
 from jetspec.engines.jetspec_plus_plus.serving.sequence import Sequence
+from jetspec.engines.jetspec_plus_plus.serving.tp_follower import (
+    TPFollowerSignal, TPFollowerVerify, pack_follower_verify,
+)
 from jetspec.engines.jetspec_plus_plus.models.registry import model_class as target_model_class, model_spec
 from jetspec.engines.jetspec_plus_plus.models.target import TargetForCausalLM
 from jetspec.engines.jetspec_plus_plus.models.sampler import Sampler
@@ -62,15 +65,44 @@ def plan_eager_verify(runner, context, *, get_mask=None):
     runner.flashinfer_graph_wrappers[(batch_size, rows)] = wrapper
 
 
-class _TapFreePickler(pickle.Pickler):
-    """Pickle Sequences without jetspec_taps (the TP followers never read them)."""
+class _FollowerPickler(pickle.Pickler):
+    """Pickle a rank-0 call for the TP followers.
+
+    A CUDA tensor argument belongs to rank 0's device, so a follower receives None and rebuilds
+    its own copy. Plain pickling would copy the tensor to the host with a device sync, and the
+    follower would rebuild it on rank 0's GPU. With drop_taps, Sequences travel without
+    jetspec_taps, which the followers never read."""
+
+    def __init__(self, file, *, drop_taps):
+        super().__init__(file)
+        self.drop_taps = drop_taps
 
     def reducer_override(self, obj):
-        if isinstance(obj, Sequence) and obj.jetspec_taps is not None:
+        if isinstance(obj, torch.Tensor) and obj.is_cuda:
+            return (type(None), ())
+        if self.drop_taps and isinstance(obj, Sequence) and obj.jetspec_taps is not None:
             state = obj.__getstate__()
             state["jetspec_taps"] = None
             return (Sequence.__new__, (Sequence,), state)
         return NotImplemented
+
+
+def wait_for_followers(events, timeout=600.0):
+    """Block until every TP follower has read the last call: each follower clears its event
+    after it reads the shared buffer. A call without a collective lets rank 0 run ahead, and
+    an early write would overwrite a call that a follower has not read yet."""
+    if len(events) == 1 and isinstance(events[0], TPFollowerSignal):
+        events[0].wait_consumed(timeout)
+        return
+    deadline = time.monotonic() + timeout
+    delay = 0.0
+    while any(event.is_set() for event in events):
+        if time.monotonic() > deadline:
+            raise RuntimeError("a TP follower did not read the last call within "
+                               f"{timeout:.0f} s")
+        time.sleep(delay)
+        delay = min(max(2 * delay, 1e-5), 1e-3)
+
 
 def shm_name():
     """The per-run shared-memory segment name. LLMEngine sets JETSPEC_SHM_NAME before it spawns
@@ -530,6 +562,10 @@ class RunnerModelSetup:
                     self._commit_graphs = capture_commit_graphs(self)
                     self.state.reset(self.state.reserved)
 
+        # The TP ranks map the peer buffers of their captured custom all-reduces before a replay.
+        from jetspec.engines.jetspec_plus_plus.models.tp_reduce import register_captured_graphs
+        register_captured_graphs()
+
         # serving: every compile of the warm-up and graph captures hit the pinned cache
         from jetspec.engines.jetspec_plus_plus.serving.compile_pin import process_check
         process_check("ready " + ("draft" if self.is_draft else "target"))
@@ -704,6 +740,9 @@ class RunnerCommands:
                   f"staged_mixed={counts['staged_mixed']} "
                   f"staged_full={counts['staged_full']} "
                   f"unstaged={counts['unstaged']}", flush=True)
+        if stage_counts := getattr(self, "_verify_stage_path_counts", None):
+            paths = " ".join(f"{path}={count}" for path, count in sorted(stage_counts.items()))
+            print(f"VERIFY_STAGE_PATH_COUNTS rank={self.rank} {paths}", flush=True)
         # serving: the served rounds' lazy compiles must have hit the pin too (reported here)
         try:
             from jetspec.engines.jetspec_plus_plus.serving.compile_pin import process_check
@@ -831,22 +870,38 @@ class RunnerCommands:
         assert self.world_size > 1 and self.rank
         self.event.wait()
         n = int.from_bytes(self.shm.buf[0:4], "little")
-        method_name, *args = pickle.loads(self.shm.buf[4:n+4])
+        command = pickle.loads(self.shm.buf[4:n+4])
         self.event.clear()
+        if isinstance(command, tuple):
+            seq_id, num_tokens, num_cached_tokens, token_ids, block_table, full = command
+            seq = getattr(self, "_tp_follower_verify", None)
+            if seq is None or seq.seq_id != seq_id:
+                seq = TPFollowerVerify(seq_id, num_tokens, num_cached_tokens, token_ids, block_table)
+                self._tp_follower_verify = seq
+            else:
+                # The same request keeps its follower-side pinned and device page storage.
+                seq.num_tokens = num_tokens
+                seq.num_cached_tokens = num_cached_tokens
+                seq.token_ids = token_ids
+                seq.block_table = block_table
+            return "run_jetspec_mixed_device", [seq, None, full]
+        method_name, *args = command
         return method_name, args
 
     def write_shm(self, method_name, *args):
         assert self.world_size > 1 and not self.rank
-        if self.config.jetspec_taps and not self.config.draft_async:
-            # Sync-slot drafter under target TP: only rank 0 reads the accumulated taps, so the
-            # followers get the sequences without them (pickling them grows with context).
-            buffer = io.BytesIO()
-            _TapFreePickler(buffer).dump([method_name, *args])
-            data = buffer.getvalue()
+        if method_name == "run_jetspec_mixed_device" and isinstance(self.event[0], TPFollowerSignal):
+            seq, _, full = args
+            data = pack_follower_verify(seq, full, self.config.speculate_k + 1 if full else 1)
         else:
-            data = pickle.dumps([method_name, *args])
+            buffer = io.BytesIO()
+            # Only rank 0 reads the accumulated taps under target TP.
+            _FollowerPickler(buffer, drop_taps=self.config.jetspec_taps and not self.config.draft_async
+                             ).dump([method_name, *args])
+            data = buffer.getvalue()
         n = len(data)
         assert n + 4 <= self.shm.size, f"SHM overflow: {n+4} > {self.shm.size}. Increase SHM buffer size."
+        wait_for_followers(self.event)
         self.shm.buf[0:4] = n.to_bytes(4, "little")
         self.shm.buf[4:n+4] = data
         for event in self.event:
@@ -1210,7 +1265,7 @@ class ModelRunner(
     Method calls retain their original stream and graph capture order.
     """
 
-    def __init__(self, config: Config, rank: int, event: Event | list[Event], is_draft: bool = False, num_tp_gpus: int = -1, init_q = None, eagle3_model_class=None, engine=None, run_config=None):
+    def __init__(self, config: Config, rank: int, event: Event | TPFollowerSignal | list[Event | TPFollowerSignal], is_draft: bool = False, num_tp_gpus: int = -1, init_q = None, eagle3_model_class=None, engine=None, run_config=None):
         from jetspec.engines.jetspec_plus_plus.serving.settings import setting
         from jetspec.engines.jetspec_plus_plus.runtime.kernel_profiles import kernel_enabled
         self.run_config = (run_config if run_config is not None else
@@ -1385,6 +1440,10 @@ class ModelRunner(
         
         if self.verbose: print(f'INSIDE MODEL RUNNER INIT, DRAFT={is_draft}', flush=True)
         self.tp_pg = None 
+        custom_allreduce = setting(self, 'engine.engine_settings.tp_custom_allreduce', '0') == "1"
+        if custom_allreduce and not is_draft and self.num_tp_gpus == 1:
+            raise ValueError("JETSPEC_TP_CUSTOM_ALLREDUCE=1 requires the target tensor-parallel "
+                             "over two GPUs (placement tp2)")
 
         if should_use_dist:
             default_port = int(os.environ.get("SSD_DIST_PORT", "1223"))
@@ -1403,6 +1462,9 @@ class ModelRunner(
                 print("SSD_SHARED_GPU_DIST backend=gloo staging=cpu", flush=True)
 
             self.tp_pg = dist.new_group(ranks=list(range(self.num_tp_gpus))) # everyone should see the new_group init even if not in group 
+            if custom_allreduce and not is_draft:
+                from jetspec.engines.jetspec_plus_plus.models.tp_reduce import install
+                install(self.tp_pg, self.device)
 
         default_dtype = torch.get_default_dtype()
         torch.set_default_dtype(self.hf_config.torch_dtype)

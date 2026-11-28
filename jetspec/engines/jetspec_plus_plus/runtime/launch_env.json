@@ -436,6 +436,7 @@
       "JETSPEC_TAIL_LEAN": "engine_settings.tail_lean",
       "JETSPEC_TAIL_PREISSUE": "engine_settings.tail_preissue",
       "JETSPEC_TAIL_PUBLISH": "engine_settings.tail_publish",
+      "JETSPEC_TP_CUSTOM_ALLREDUCE": "engine_settings.tp_custom_allreduce",
       "JETSPEC_VERIFY_CUT_MLPGLUE": "engine_settings.verify_cut_mlpglue",
       "JETSPEC_VERIFY_DEVICE": "engine_settings.jetspec_verify_device",
       "JETSPEC_VERIFY_CUT_LEAN27B": "engine_settings.verify_cut_lean27b",
@@ -2148,6 +2149,17 @@
         ],
         "reader": "serve",
         "note": "count host/device synchronizations in block-head device verify"
+      },
+      "JETSPEC_TP_CUSTOM_ALLREDUCE": {
+        "name": "JETSPEC_TP_CUSTOM_ALLREDUCE",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": "target TP (placement tp2) sums small tensors with FlashInfer's custom all-reduce, not NCCL"
       },
       "JETSPEC_VERIFY_CUT_LEAN27B": {
         "name": "JETSPEC_VERIFY_CUT_LEAN27B",
@@ -9785,6 +9797,17 @@
           "1"
         ],
         "why": "linear_head.blockhead_graph_requested raises: the graphed block head refuses the eager regime"
+      },
+      {
+        "name": "JETSPEC_TP_CUSTOM_ALLREDUCE",
+        "when": [
+          "1"
+        ],
+        "other": "SSD_SHARED_GPU_DIST",
+        "values": [
+          "gloo"
+        ],
+        "why": "the custom all-reduce reads the peer GPU's buffer; a one-GPU placement has no peer GPU"
       }
     ],
     "rows_waiver": [

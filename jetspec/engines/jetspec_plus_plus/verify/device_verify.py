@@ -17,12 +17,18 @@ def prepare_single_verify_tensors(proposals, cached_tokens, block_table, block_s
 
 def stage_single_verify_inputs(buffers, proposals, cached_tokens, block_table, block_size, *,
                                input_staged=False, fused=False):
-    """Build one verify row directly in the replay buffers."""
-    if fused and proposals.is_cuda:
+    """Build one verify row in the replay buffers and return the staging path."""
+    if fused and (proposals.is_cuda or (buffers["input_ids"].is_cuda and proposals.is_pinned())):
         from jetspec.engines.jetspec_plus_plus.kernels.verify.stage_inputs import stage_inputs
+        if not proposals.is_cuda:
+            # A TP follower receives the next proposal after rank 0 has consumed
+            # the gathered logits from this replay, so its pinned row is safe to reuse.
+            device_row = buffers["input_ids"][:proposals.shape[0]]
+            device_row.copy_(proposals, non_blocking=True)
+            proposals, input_staged = device_row, True
         stage_inputs(buffers, proposals, cached_tokens, block_table, block_size,
                      input_staged=input_staged)
-        return
+        return "fused"
     width = proposals.shape[0]
     if not input_staged:
         buffers["input_ids"][:width].copy_(proposals)
@@ -39,6 +45,7 @@ def stage_single_verify_inputs(buffers, proposals, cached_tokens, block_table, b
     buffers["cu_seqlens_q"][:1].fill_(0)
     buffers["cu_seqlens_q"][1:2].fill_(width)
     buffers["context_lens"][:1].fill_(cached_tokens + width)
+    return "torch"
 
 
 def stage_single_verify_inputs_host(buffers, proposal_host, cached_tokens,

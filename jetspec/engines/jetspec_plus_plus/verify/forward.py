@@ -186,6 +186,20 @@ class TargetRunner(ModelRunner):
             raise RuntimeError("direct N=1 verify input is disabled")
         return self._jetspec_mixed_vars["input_ids"][:width].view(1, width)
 
+    def _follower_proposal(self, seq: Sequence, width: int) -> torch.Tensor:
+        """Return a TP follower's copy of the proposal, in its own pinned host row.
+
+        Rank 0 appended the proposal to the sequence before the call, so the pickled token IDs
+        end with it. The sequence carries the row, as rank 0's does for host staging."""
+        row = getattr(self, "_follower_proposal_host", None)
+        if row is None:
+            row = torch.empty(self.config.speculate_k + 1, dtype=torch.int64, device="cpu",
+                              pin_memory=self.device.type == "cuda")
+            self._follower_proposal_host = row
+        row.numpy()[:width] = seq.token_ids[-width:]
+        seq._jetspec_verify_proposal_host = row
+        return row[:width]
+
     @torch.inference_mode()
     def _capture_jetspec_mixed_graphs(self):
         """Warm exact mixed shapes before serving, sharing one replay buffer/pool."""
@@ -509,6 +523,11 @@ class TargetRunner(ModelRunner):
                 and not (self.config.jetspec_taps and ssd_verify_device)):
             raise ValueError("device mixed verify requires the JetSpec target and its knob")
         width = self.config.speculate_k + 1 if full else 1
+        if proposals is None:
+            # A TP follower: the follower pickler keeps rank 0's device proposal on rank 0.
+            if getattr(self, "rank", 0) == 0:
+                raise ValueError("device mixed verify needs the proposal on TP rank 0")
+            proposals = self._follower_proposal(seq, width)
         if len(seq) - seq.num_cached_tokens != width or proposals.shape[0] < width:
             raise ValueError("device mixed verify received the wrong query width")
         # The previous outcome's D2H mirror is the exact committed prefix.
@@ -550,6 +569,7 @@ class TargetRunner(ModelRunner):
                 plan_host["kv_last_page_len"][0] = (kv_len - 1) % self.block_size + 1
         host_stage = stage_host and (verify_device or ssd_verify_device)
         if early:
+            stage_path = "early"
             source = (getattr(seq, "_jetspec_verify_proposal_host", None)
                       if host_stage else proposals)
             if source is None:
@@ -563,6 +583,7 @@ class TargetRunner(ModelRunner):
                 if host_stage:
                     self._jetspec_staged_page_ids = page_ids
             if host_stage:
+                stage_path = "host"
                 proposal_host = getattr(seq, "_jetspec_verify_proposal_host", None)
                 if proposal_host is None or proposal_host.shape[0] < width:
                     raise RuntimeError("host verify staging lacks the pinned proposal row")
@@ -591,9 +612,14 @@ class TargetRunner(ModelRunner):
                         self.block_size, self._jetspec_verify_stage_host[width],
                         input_staged=direct)
             else:
-                stage_single_verify_inputs(
+                stage_path = stage_single_verify_inputs(
                     gv, proposals[:width], prefix_len, gv["block_tables"][0], self.block_size,
                     input_staged=direct, fused=getattr(self, "_verify_stage_device_enabled", False))
+        if getattr(self, "num_tp_gpus", 1) > 1:
+            counts = getattr(self, "_verify_stage_path_counts", None)
+            if counts is None:
+                counts = self._verify_stage_path_counts = {}
+            counts[stage_path] = counts.get(stage_path, 0) + 1
         if (getattr(self, "_verify_input_direct_enabled", False) and
                 hasattr(self, "_jetspec_n1_context")):
             context_state._CONTEXT = self._jetspec_n1_context[width]
@@ -620,8 +646,11 @@ class TargetRunner(ModelRunner):
                 timing.gpu_begin(device_verify=True)
             graph.replay()
             logits_started = time.perf_counter()
-            # lm_head keeps a leading batch dim; greedy accept wants [width, vocab].
-            logits = self.model.compute_logits(gv["outputs"][:width], last_only=False).reshape(width, -1)
+            # lm_head keeps a leading batch dim; greedy accept wants [width, vocab]. Under target
+            # TP the head gathers the logits to rank 0, and a follower gets None.
+            logits = self.model.compute_logits(gv["outputs"][:width], last_only=False)
+            if logits is not None:
+                logits = logits.reshape(width, -1)
             if timing is not None:
                 timing.gpu_end()
             ended = time.perf_counter()

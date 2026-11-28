@@ -24,7 +24,10 @@ HASHES = {model: {dataset: SEALS[key] for dataset, key in sources.items()}
 ARMS = {
     '8b': {'AR': ('ar', 'ar-graphed', 'one_gpu'),
            'DS': ('blockhead', 'blockhead15-800k-graphed', 'one_gpu'),
-           'JetSpec++': ('jetspecpp', None, 'pair')},
+           'JetSpec++': ('jetspecpp', None, 'pair'),
+           # Optional, outside the paper population: the DSpark recipe with the target
+           # tensor-parallel over both GPUs and the block head on rank 0.
+           'DS-TP2': ('blockhead', 'blockhead15-800k-graphed', 'tp2')},
     '27b': {'AR': ('ar', 'ar-hybrid27b-graphed', 'one_gpu'),
             'DS': ('blockhead', 'blockhead27b-800k-e6-graphed-sm100', 'one_gpu'),
             'JetSpec++': ('jetspecpp', None, 'pair')}}
@@ -33,6 +36,7 @@ TUNING = {
     '8b': {
         'AR': ('target_forward', 'cuda_arch'),
         'DS': ('target_forward', 'cuda_arch', 'ds_draft', 'staging', 'taps', 'verify_cuts'),
+        'DS-TP2': ('target_forward', 'cuda_arch', 'ds_draft', 'staging', 'taps', 'verify_cuts'),
         'JetSpec++': ('cuda_arch', 'reference', 'staging', 'taps', 'verify_cuts'),
     },
     '27b': {
@@ -55,7 +59,8 @@ HOST_VERIFY_STAGING = dict(JETSPEC_VERIFY_STAGE_DEVICE='0', JETSPEC_VERIFY_STAGE
 # The dense speculative arms use the target model's FlashInfer forward.
 REFERENCE_VERIFY = {'8b': dict(REFERENCE_STAGING, SSD_ATTENTION_BACKEND='flashinfer')}
 # Each speculative arm verifies on its own N=1 device path.
-VERIFY_DEVICE = {'DS': 'SSD_VERIFY_DEVICE', 'JetSpec++': 'JETSPEC_VERIFY_DEVICE'}
+VERIFY_DEVICE = {'DS': 'SSD_VERIFY_DEVICE', 'DS-TP2': 'SSD_VERIFY_DEVICE',
+                 'JetSpec++': 'JETSPEC_VERIFY_DEVICE'}
 # The 8B cuts share the target forward. The embedding gather requires TP=1.
 VERIFY_CUT_ARMS = tuple(arm for arm, groups in TUNING['8b'].items() if 'verify_cuts' in groups)
 VERIFY_CUTS = {'embedgather': 'JETSPEC_VERIFY_CUT_EMBEDGATHER',
@@ -65,10 +70,23 @@ JETSPEC_DEFAULT_HARDWARE = 'gb200-pair'
 DS_DRAFT_KERNELS = dict(JETSPEC_BLOCKHEAD_ATTN_LEN='1', JETSPEC_BLOCKHEAD_GLUE_LEAN='1',
                         JETSPEC_BLOCKHEAD_QKV_FUSED='1', JETSPEC_BLOCKHEAD_LMHEAD_KN='1',
                         JETSPEC_BLOCKHEAD_MARKOV_FUSED='1')
+# A tensor-parallel target sums its TP partial outputs with the custom all-reduce, which beat
+# NCCL at the 16-row verify on an A100 NVLink pair.
+TP2_SETTINGS = dict(JETSPEC_TP_CUSTOM_ALLREDUCE='1')
 
 
 def tuning(job):
     return TUNING[job['model']][job['arm']]
+
+
+def gpus(model, arm):
+    """The GPU count of an arm: the JetSpec++ pair and the tensor-parallel target take two."""
+    return 2 if ARMS[model][arm][2] in ('pair', 'tp2') else 1
+
+
+def placement_settings(job):
+    """The engine settings that the arm's placement adds."""
+    return dict(TP2_SETTINGS) if ARMS[job['model']][job['arm']][2] == 'tp2' else {}
 
 
 def baseline_settings(job):
@@ -77,13 +95,13 @@ def baseline_settings(job):
     if 'ds_draft' not in groups:
         return {}
     return {VERIFY_DEVICE[job['arm']]: '1', **DS_DRAFT_KERNELS, **REFERENCE_STAGING,
-            'JETSPEC_VERIFY_PLAN_REUSE': '1'}
+            'JETSPEC_VERIFY_PLAN_REUSE': '1', **placement_settings(job)}
 
 
 def verify_staging_overrides(job, cuda_arch):
     """Use host staging for 8B speculative arms on A100."""
     if cuda_arch == '8.0' and 'staging' in tuning(job):
-        return dict(HOST_VERIFY_STAGING, JETSPEC_VERIFY_INPUT_DIRECT='1')
+        return dict(HOST_VERIFY_STAGING, JETSPEC_VERIFY_INPUT_DIRECT=str(int(job['arm'] != 'DS-TP2')))
     return {}
 
 
@@ -102,8 +120,8 @@ def setting_field(name):
 def validate_verify_cut_selection(model, arms, cuts):
     if cuts and model != '8b':
         raise ValueError('verify cuts require 8B')
-    if 'embedgather' in cuts and any(ARMS[model][arm][2] == 'tp2' for arm in arms):
-        raise ValueError('--verify-cut embedgather requires TP=1')
+    if 'embedgather' in cuts and 'DS-TP2' in arms:
+        raise ValueError('--verify-cut embedgather requires TP=1; DS-TP2 uses TP=2')
 
 
 def verify_cut_settings(job):
@@ -162,7 +180,7 @@ def read_record(job, output, cache_root, *, cpu_pin='auto', hardware=None):
         names = dict(names, hardware=hardware)
         overrides.append('hardware.hardware_settings.cuda_arch=' + json.dumps(cuda_arch))
     overrides += ['hardware.placement=' + json.dumps(placement),
-                  'hardware.devices=' + json.dumps(list(range(2 if placement == 'pair' else 1))),
+                  'hardware.devices=' + json.dumps(list(range(gpus(job['model'], job['arm'])))),
                   'hardware.cpu_pin=' + json.dumps(cpu_pin),
                   'benchmark.count=32', 'benchmark.cap=2048', 'benchmark.stop_at_eos=true',
                   'benchmark.temperature=0', 'benchmark.seed=0', 'benchmark.repeats=1']
@@ -470,10 +488,11 @@ def validate_read(output, log, job, prompts, original, record, *, campaign=None,
                    campaign_sha256=sha256(Path(str(output) + '.campaign.json')))
     groups = tuning(job)
     if 'staging' in groups:
-        # The dense speculative arms launched the reference verify settings, in the
+        # The dense speculative arms launched the reference verify and its placement settings, in the
         # environment that the ranks read and in the config that selects their kernels.
         settings = record['config']['engine'].get('engine_settings', {})
-        expected = {**REFERENCE_VERIFY[job['model']], **completed_taps_settings(job)}
+        expected = {**REFERENCE_VERIFY[job['model']], **placement_settings(job),
+                    **completed_taps_settings(job)}
         expected.update({name: recipe['environment'][name] for name in REFERENCE_STAGING})
         for name, value in expected.items():
             assert env.get(name) == value == settings.get(setting_field(name)), (

@@ -24,8 +24,11 @@ from jetspec.engines.jetspec_plus_plus.runtime.round_timing import VERIFY_DEVICE
 ROOT = Path(__file__).resolve().parents[3] / 'jetspec/engines/jetspec_plus_plus'
 MODELS = {'qwen3-8b': '8b', 'qwen3.8-27b': '27b'}
 PAPER_ARMS = {'8b': ('AR', 'DS', 'JetSpec++'), '27b': ('AR', 'DS', 'JetSpec++')}
-NAMES = {'DS': 'DSpark'}
+# Arms outside the paper population, which run only when named.
+OPTIONAL_ARMS = {'8b': ('DS-TP2',), '27b': ()}
+NAMES = {'DS': 'DSpark', 'DS-TP2': 'DSpark TP2'}
 BASELINES = {'8b': {'dspark': 'DS'}, '27b': {'dspark': 'DS'}}
+OPTIONAL_BASELINES = {'8b': {'dspark-tp2': 'DS-TP2'}, '27b': {}}
 METHOD_ARMS = {'8b': 'JetSpec++', '27b': 'JetSpec++'}
 OFFSETS = (0, 32, 64, 96)
 WEIGHTS = dict(tok_s='steady_ms', tau='rounds', round='steady_rounds',
@@ -45,7 +48,8 @@ def parser():
     p.add_argument('--hardware', metavar='PROFILE', help='use one hardware profile for all arms')
     p.add_argument('--benchmarks', default='gsm8k,math500')
     p.add_argument('--baselines', default='dspark',
-                   help='comma-separated baselines beside AR and JetSpec++: dspark, '
+                   help='comma-separated baselines beside AR and JetSpec++: dspark, dspark-tp2 '
+                        '(8B: DSpark with the target tensor-parallel over both GPUs), '
                         'or all for the paper population')
     p.add_argument('--arms', help='comma-separated protocol arm names, overriding --baselines; AR is always included')
     p.add_argument('--verify-cut', action='append', default=[], choices=protocol.VERIFY_CUTS,
@@ -68,13 +72,14 @@ def jobs(args):
     if args.arms:
         arms = args.arms.split(',')
     else:
-        names = BASELINES[model]
-        chosen = list(names) if args.baselines == 'all' else args.baselines.split(',')
+        names = {**BASELINES[model], **OPTIONAL_BASELINES[model]}
+        chosen = list(BASELINES[model]) if args.baselines == 'all' else args.baselines.split(',')
         if set(chosen) - set(names):
             raise ValueError('baselines must be selected from ' + ','.join(names) + ' or all')
         arms = ['AR', *(names[name] for name in chosen), METHOD_ARMS[model]]
-    if set(arms) - set(PAPER_ARMS[model]):
-        raise ValueError('arms must be selected from ' + ','.join(PAPER_ARMS[model]))
+    known = PAPER_ARMS[model] + OPTIONAL_ARMS[model]
+    if set(arms) - set(known):
+        raise ValueError('arms must be selected from ' + ','.join(known))
     protocol.validate_verify_cut_selection(model, arms, args.verify_cut)
     benchmarks = args.benchmarks.split(',')
     if not benchmarks or set(benchmarks) - {'gsm8k', 'math500'} or len(set(benchmarks)) != len(benchmarks):
@@ -86,12 +91,12 @@ def jobs(args):
     if set(offsets) - set(OFFSETS) or len(set(offsets)) != len(offsets):
         raise ValueError('offsets must be distinct values from 0,32,64,96')
     for dataset in benchmarks:
-        for arm in PAPER_ARMS[model]:
+        for arm in known:
             if arm not in arms and arm != 'AR':
                 continue
             for offset in offsets:
                 job = dict(model=model, dataset=dataset, arm=arm, offset=offset,
-                           devices=args.devices if protocol.ARMS[model][arm][2] == 'pair' else devices[0])
+                           devices=args.devices if protocol.gpus(model, arm) == 2 else devices[0])
                 if args.verify_cut and arm in protocol.VERIFY_CUT_ARMS:
                     job['verify_cuts'] = list(dict.fromkeys(args.verify_cut))
                 yield job
@@ -289,7 +294,7 @@ def pool(reads):
         values['verify_host'] = values['verify']
         values['verify'] = device_mean
         result.append(dict(model=model, dataset=dataset, arm=arm,
-                           gpus=2 if protocol.ARMS[model][arm][2] == 'pair' else 1, **values))
+                           gpus=protocol.gpus(model, arm), **values))
     for row in result:
         ar = next(r for r in result if (r['model'],r['dataset'],r['arm']) == (row['model'],row['dataset'],'AR'))
         row['speedup'] = row['tok_s']/ar['tok_s']
@@ -371,6 +376,7 @@ def run(args):
         write_json(output/'groups.json', reads)
         for read in reads:
             print(read['dataset'], NAMES.get(read['arm'], read['arm']), f"p{read['offset']:03d}",
+                  f"gpus={protocol.gpus(read['model'], read['arm'])}",
                   json.dumps({k: round(v, 3) for k, v in read['values'].items() if v is not None}))
         return 0
     table = pool(reads)

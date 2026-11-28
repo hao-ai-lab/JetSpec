@@ -6,6 +6,7 @@ from jetspec.engines.jetspec_plus_plus.serving.sampling_params import SamplingPa
 from jetspec.engines.jetspec_plus_plus.serving.token_text import infer_model_family
 from jetspec.engines.jetspec_plus_plus.serving.sequence import Sequence
 from jetspec.engines.jetspec_plus_plus.serving.scheduler import Scheduler
+from jetspec.engines.jetspec_plus_plus.serving.tp_follower import TPFollowerSignal
 from jetspec.engines.jetspec_plus_plus.models.target import JETSPEC_TARGET_LAYER_IDS
 from jetspec.engines.jetspec_plus_plus.draft.rank import DraftRunner
 from jetspec.engines.jetspec_plus_plus.serving._source_checkout import baseline_module
@@ -163,7 +164,8 @@ class LLMEngine:
         for i in range(1, self.num_tp_gpus):
             if self.config.verbose:
                 print(f'creating ModelRunner process {i}', flush=True)
-            event = ctx.Event()
+            event = (TPFollowerSignal(ctx) if self.blockhead_checkpoint_dir and self.num_tp_gpus == 2
+                     else ctx.Event())
             # can't pass kwargs through ctx.Process args
             from jetspec.engines.jetspec_plus_plus.serving.settings import run_rank
             process = ctx.Process(target=run_rank, args=(
