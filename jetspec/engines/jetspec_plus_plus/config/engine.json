@@ -163,5 +163,12 @@
       "verify_stage_early": "0",
       "verify_stage_host": "0"
     }
+  },
+  "fast-sm100-host": {
+    "extends": "fast",
+    "release_finished_requests": true,
+    "engine_settings": {
+      "verify_stage_device": "0"
+    }
   }
 }

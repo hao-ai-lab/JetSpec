@@ -55,4 +55,10 @@ class RoundRecords:
         if pending is None or pending[0] is not seq:
             raise RuntimeError("late JetSpec record does not match the replay row")
         self._pending_jetspec_record = None
+        decision_metrics = getattr(self, '_pending_jetspec_decision_metrics', None)
+        if decision_metrics is not None:
+            key, fraction = decision_metrics
+            self.metrics[key] += 1
+            self.metrics['jetspec_late_fraction'] = fraction
+            self._pending_jetspec_decision_metrics = None
         self._append_jetspec_round_record(*pending)

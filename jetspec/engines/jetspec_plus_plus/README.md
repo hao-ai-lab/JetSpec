@@ -76,6 +76,8 @@ python -m jetspec.engines.jetspec_plus_plus \
   --cache-root /path/to/compiler-cache
 ```
 
+On the Qwen3-8B sm100 J1-R1 serve path, `--engine fast-host` stages verification on the host for rounds that do not launch ahead.
+
 Choose the target with `--model` and the J/R schedule with `--schedule`. `fast` uses CUDA graphs and accepts on the GPU with fused kernels.
 
 | `--model` | `--schedule` | `--engine` | Compute capability |

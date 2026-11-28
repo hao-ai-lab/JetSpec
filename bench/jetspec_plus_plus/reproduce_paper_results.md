@@ -20,7 +20,7 @@ python bench/jetspec_plus_plus/reproduce_paper_results.py --model qwen3.8-27b --
   --host-values /path/to/host-27b.json --devices 0,1 --output-dir /path/to/table3-27b
 ```
 
-The 8B host-file-only example runs AR on the width-one device graph with the causal FlashInfer wrapper and ordinary projections. On a B200 pair, select native decode, GEMV and PDL with:
+On B200 or GB200, the 8B host-file-only example uses the tuned JetSpec++ draft and gives AR native width-one decode, GEMV and PDL. You can also select the B200 profile explicitly:
 
 ```sh
 python bench/jetspec_plus_plus/reproduce_paper_results.py --model qwen3-8b --arms AR --hardware b200-pair \
@@ -64,9 +64,10 @@ Map each registration name below to an absolute directory, and name the director
 - `--baselines dspark` is the default; AR and JetSpec++ always run.
 - `--baselines dspark,dspark-tp2` adds the optional 8B arm `DS-TP2`, outside the paper population. It runs the DSpark recipe with the target tensor-parallel over both cards and the block head on rank 0. Like the DS arm, it runs the reference verify, and it sums the TP partial outputs with the custom all-reduce (`JETSPEC_TP_CUSTOM_ALLREDUCE=1`). The GPUs column shows 2 for this arm.
 - `--arms` selects `AR,DS,JetSpec++` directly, and `DS-TP2` on 8B. AR is always included.
-- `--verify-cut embedgather --verify-cut glue8b` enables the two optional 8B cuts in DSpark and JetSpec++. Each flag can be used alone. DS-TP2 supports `glue8b`; `embedgather` requires a single-rank target. Omit both flags for the default Table 3 run. Use the same flags when resuming or reducing an existing run.
+- The Qwen3-8B command uses `--hardware` or the host file's `cuda_arch` to select staging and pair the tuned JetSpec++ draft with the AR width-one settings on B200 or GB200. A plan resolved without either source leaves both sets of tuning off.
   To measure both verify cuts on the first 32 GSM8K prompts with CPU affinity disabled,
   use `--verify-cut embedgather --verify-cut glue8b --cpu-pin off --benchmarks gsm8k --offsets 0`.
+- `--verify-cut embedgather --verify-cut glue8b` enables the two optional 8B cuts in DSpark and JetSpec++. Each flag can be used alone. DS-TP2 supports `glue8b`; `embedgather` requires a single-rank target. Omit both flags for the default Table 3 run. Use the same flags when resuming or reducing an existing run.
 - `--benchmarks gsm8k,math500` selects the benchmarks.
 - `--offsets 0` reads one group of 32 prompts per arm. Fewer than four groups print per-group values without pooling.
 - `--resume` keeps the groups that already validate and reads the rest. A damaged read with matching launch settings moves to a numbered invalid subdirectory before its rerun.
@@ -84,9 +85,9 @@ for example with `hf download REPOSITORY --revision REVISION --local-dir DIRECTO
 - Every group must validate before it enters the table. Repeated runs of a group receive the weight of one group.
 - Rule A cuts capped repetition loops only in analysis, and it keeps the closing round's complete time.
 - Tau includes all retained rounds. Throughput, round, verify, hit and conditional tau omit each request's first decode round. Beyond verify is the mean round time minus the mean device-timer verify time.
-- The 8B JetSpec++ arm selects the `reference` preset in `jetspec/engines/jetspec_plus_plus/config/engine.json`. The 27B arm selects `fast-sm100` with host staging (`JETSPEC_VERIFY_STAGE_HOST=1`).
+- The 8B JetSpec++ arm selects the served `fast-sm80` preset on A100. On sm100 it selects `qwen3-8b-draft-sm100` from `jetspec/engines/jetspec_plus_plus/config/engine-presets.json`, which adds tuned draft settings to the `reference` engine. The 27B arm selects `fast-sm100` with host staging (`JETSPEC_VERIFY_STAGE_HOST=1`).
 - DSpark and JetSpec++ both use N=1 device verify. The default and sm100 8B plans use fused device staging. The 27B speculative plans leave fused device staging off.
-- Select an explicit A100 hardware profile with `--hardware` to use the measured 8B staging defaults. DS, DS-TP2 and the JetSpec++ reference use early pinned-host blob staging with plan reuse and lean planning. DS and JetSpec++ also write proposals directly into the graph input. Width-one AR uses fused device staging.
+- On A100, DS, DS-TP2 and JetSpec++ use early pinned-host blob staging with plan reuse and lean planning. DS and JetSpec++ also write proposals directly into the graph input. Width-one AR uses fused device staging.
 - For 8B, every arm, including AR, runs the target model's own kernels. The 27B arms replay the upstream sealed recipes.
 - Every read validates its resolved verifier and staging settings (`paper/protocol.py`).
 - Per-round timing (anatomy lite) is on in every arm.

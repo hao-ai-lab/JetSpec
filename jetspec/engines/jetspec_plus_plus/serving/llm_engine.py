@@ -133,6 +133,33 @@ class LLMEngine:
         config.run_config = self.run_config
         config.method_settings = method
         self.config = config
+        if self.run_config.engine.engine_settings.pair_candidate_device == '1' and (
+                self.run_config.engine.engine_settings.verify_launch_ahead != '1'
+                or self.run_config.hardware.hardware_settings.rank_device_map != '0,1'
+                or self.run_config.benchmark.benchmark_settings.w240_warmup != '1'):
+            raise ValueError('JETSPEC_PAIR_CANDIDATE_DEVICE=1 requires launch-ahead, '
+                             'SSD_RANK_DEVICE_MAP=0,1 and the pair warmup')
+        if (self.run_config.engine.engine_settings.verify_round_lean == '1'
+                and self.run_config.engine.engine_settings.verify_launch_ahead != '1'):
+            raise ValueError('JETSPEC_VERIFY_ROUND_LEAN=1 requires JETSPEC_VERIFY_LAUNCH_AHEAD=1')
+        if (self.run_config.engine.engine_settings.verify_plan_table == '1'
+                and self.run_config.engine.engine_settings.verify_launch_ahead != '1'):
+            raise ValueError('JETSPEC_VERIFY_PLAN_TABLE=1 requires JETSPEC_VERIFY_LAUNCH_AHEAD=1')
+        if (self.run_config.engine.engine_settings.verify_launch_ahead == '1'
+                and self.run_config.engine.engine_settings.verify_n1_fastloop != '1'):
+            raise ValueError('JETSPEC_VERIFY_LAUNCH_AHEAD=1 requires JETSPEC_VERIFY_N1_FASTLOOP=1')
+        if (self.run_config.engine.engine_settings.verify_n1_fastloop == '1'
+                and self.run_config.engine.engine_settings.verify_overlap_bookkeeping != '1'):
+            raise ValueError('JETSPEC_VERIFY_N1_FASTLOOP=1 requires '
+                             'JETSPEC_VERIFY_OVERLAP_BOOKKEEPING=1')
+        if self.run_config.engine.engine_settings.verify_overlap_bookkeeping == '1' and (
+                not (config.jetspec and config.speculate and config.draft_async)
+                or config.num_gpus != 2 or config.max_num_seqs != 1 or config.jetspec_sync
+                or config.enforce_eager or self.blockhead_checkpoint_dir or self.sync_drafter_checkpoint_dir
+                or self.run_config.engine.engine_settings.jetspec_verify_device != '1'
+                or self.run_config.engine.engine_settings.verify_publish_first != '1'):
+            raise ValueError('JETSPEC_VERIFY_OVERLAP_BOOKKEEPING=1 requires the N=1 JetSpec++ '
+                             'graphed pair with device verify and JETSPEC_VERIFY_PUBLISH_FIRST=1')
         eagle3_model_class = None
         if config.use_eagle:
             eagle3_model_class = baseline_module('eagle3_draft_llama3').Eagle3DraftForCausalLM
@@ -317,9 +344,17 @@ class LLMEngine:
 
     def step(self, step: InferenceStep):
         t = perf_counter()
+        overlap = getattr(step, 'overlap_bookkeeping', False)
+        seqs = step.steady_decode_seqs() if getattr(step, 'verify_n1_fastloop', False) else None
+        steady = seqs is not None
         timing = getattr(self.model_runner, '_anatomy_lite', None)
         start_ns = monotonic_ns() if timing is not None else None
-        seqs, is_prefill = self.scheduler.schedule()
+        if steady:
+            is_prefill = False
+        else:
+            if overlap:
+                step.prepare_schedule()
+            seqs, is_prefill = self.scheduler.schedule()
         if timing is not None and not is_prefill:
             if len(seqs) != 1:
                 raise ValueError("anatomy-lite requires sequential N=1 reads")
@@ -328,11 +363,22 @@ class LLMEngine:
             seq._anatomy_lite_round = round_id + 1
             timing.begin(seq.seq_id, round_id, start_ns)
             timing.stamp('schedule_end')
-        ttl_tokens = step.prefill(seqs) if is_prefill else step.decode(seqs)
+        ttl_tokens = (step.decode_n1(seqs) if steady else
+                      step.prefill(seqs) if is_prefill else step.decode(seqs))
         if timing is not None and not is_prefill:
             timing.finish()
 
         time_taken = perf_counter() - t
+
+        if overlap and not is_prefill and not any(seq.is_finished for seq in seqs):
+            def finish_decode_metrics():
+                METRICS["decode_total_time"] += time_taken
+                METRICS["decode_total_tokens"] += ttl_tokens
+
+            step.defer_bookkeeping(finish_decode_metrics)
+            if timing is not None:
+                timing.close_step()
+            return []
 
         if is_prefill:
             METRICS["prefill_total_time"] += time_taken
@@ -601,6 +647,7 @@ class LLMEngine:
                 self._validate_width_one_ar_sampling(sp)
 
         self._completed_jetspec_taps.clear()
+        METRICS.pop('jetspec_launch_ahead_counts', None)
         for k in METRICS:
             METRICS[k] = ({} if k == "jetspec_split_draft_ms_by_rank" else
                           [] if isinstance(METRICS[k], list) else 0)
@@ -623,13 +670,19 @@ class LLMEngine:
                     flush=True,
                 )
             i += 1
+            if getattr(inference_step, 'verify_launch_ahead', False):
+                inference_step._launch_ahead_final_step = i == max_steps
             t = perf_counter()
             output = self.step(inference_step)
             time_taken = perf_counter() - t
             if (getattr(self.model_runner, '_anatomy_lite', None) is not None
                     and self.run_config.engine.engine_settings.device_host_stamps == '1'):
                 self.model_runner._anatomy_lite.close_native_step(t, time_taken)
-            METRICS["target_step_times"].append(time_taken)
+            if getattr(inference_step, 'overlap_bookkeeping', False):
+                inference_step.defer_bookkeeping(
+                    lambda elapsed=time_taken: METRICS["target_step_times"].append(elapsed))
+            else:
+                METRICS["target_step_times"].append(time_taken)
 
             if stream_callback:
                 for seq in self.scheduler.running:
@@ -647,10 +700,17 @@ class LLMEngine:
                 outputs[seq_id] = token_ids
                 if use_tqdm:
                     pbar.update(1)
+        if getattr(inference_step, 'overlap_bookkeeping', False):
+            inference_step.flush_deferred_bookkeeping(include_verify_metrics=self.is_finished())
         if self.blockhead_checkpoint_dir or self.sync_drafter_checkpoint_dir:
             complete_metric_rounds(METRICS)
         if getattr(self.model_runner, '_anatomy_lite', None) is not None:
-            METRICS['anatomy_lite'].append(self.model_runner._anatomy_lite.export())
+            timing = self.model_runner._anatomy_lite
+            METRICS['anatomy_lite'].append(timing.export())
+            if self.config.jetspec:
+                observations = timing.export_observations()
+                if observations:
+                    METRICS.setdefault('jetspec_handoff_observations', []).extend(observations)
         outputs = [outputs[seq_id] for seq_id in sorted(outputs)]
         outputs = [{"text": self.tokenizer.decode(
             token_ids), "token_ids": token_ids} for token_ids in outputs]

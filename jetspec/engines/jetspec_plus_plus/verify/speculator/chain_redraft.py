@@ -69,6 +69,9 @@ class ChainRedraft:
         finally:
             self._chain_expected.discard(key)
         wait_ms = (time.perf_counter() - waited) * 1000
+        timing = getattr(self, '_anatomy_lite', None)
+        if timing is not None:
+            timing.observe('redraft_intake_ns', round(wait_ms * 1_000_000))
         self.metrics.setdefault("jetspec_chain_redraft_wait_ms", []).append(wait_ms)
         self._chain_redraft_info = (*key, delivered is not None, wait_ms)
         if delivered is None:

@@ -21,6 +21,7 @@ import numpy as np
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from jetspec.engines.jetspec_plus_plus.draft import smallm_kn
 import torch
 from jetspec.engines.jetspec_plus_plus.models.config import setting
 from safetensors import SafetensorError, safe_open
@@ -394,8 +395,9 @@ def decoder_lean_project(layer, fused, hidden, pending, rope):
         normed = fused.fast_rms_norm(hidden, layer.input_layernorm.weight,
                                      layer.input_layernorm.variance_epsilon)
     else:
-        normed, hidden = fused.fast_add_rms_norm(
-            *pending, layer.input_layernorm.weight, layer.input_layernorm.variance_epsilon)
+        from jetspec.engines.jetspec_plus_plus.kernels.trim_jpass import take
+        # draft_trim_jpass: a Ready pair already carries this norm (the previous MLP block applied it)
+        normed, hidden = take(pending, layer.input_layernorm, fused)
     if (kernel_enabled('decoder_qkv_fused', '1')
             and getattr(attn, '_decoder_dense', type(attn) is Qwen3Attention) and hasattr(attn, '_decoder_qkv')):
         query, key, value = _decoder_packed_project(attn, fused, normed, rope)
@@ -416,7 +418,7 @@ def _decoder_packed_project(attn, fused, source, rope, *, prefix=False):
     precision = getattr(projection, 'precision', None)
     from jetspec.engines.jetspec_plus_plus.models.target_linear import packed_draft_linear
     project = packed_draft_linear if precision is None else precision.linear
-    parts = project(source, weight, bias).split(widths, dim=-1)
+    parts = project(source, smallm_kn.weight_for(weight, source), bias).split(widths, dim=-1)
     cos, sin = rope
     head_dim = attn.head_dim
     kv_heads = attn.k_proj.out_features // head_dim
@@ -497,14 +499,40 @@ def decoder_merged_attention(layer, query, key, value, length, count, prefix):
                          prefix=prefix)
 
 
-def decoder_lean_finish(layer, fused, hidden, attended):
+def decoder_lean_finish(layer, fused, hidden, attended, following=None, site='decoder_read', owned=False):
     """``decoder_layer_lean`` after its attention: o_proj, the post add+norm and the
-    silu MLP.  Returns the (mlp_output, residual) pair."""
+    silu MLP.  Returns the (mlp_output, residual) pair.
+
+    ``following`` (draft_trim_jpass) is the norm after this layer: when the fused MLP
+    block can apply it, the result is a ``trim_jpass.Ready`` (normalized, residual) pair.
+    ``site`` names the read in the trim's engagement record. ``owned`` (draft_trim_mlpnorm):
+    hidden is the previous layer's own MLP-block residual, which o_proj may sum into in place."""
     attended = attended.reshape(*hidden.shape[:-1], -1).contiguous()
-    normed, hidden = fused.fast_add_rms_norm(
-        layer.self_attn.o_proj(attended), hidden, layer.post_attention_layernorm.weight,
-        layer.post_attention_layernorm.variance_epsilon)
+    fold = None
+    if owned:
+        from jetspec.engines.jetspec_plus_plus.kernels.adapter.trim_mlpnorm import decoder_fold
+        fold = decoder_fold(layer, fused, hidden, attended, following, site=site)
+        if fold is not None and fold[0] is not None:
+            return fold[0]  # draft_trim_mlpnorm's prenorm block ran: no norm launch, no draft_mlp_pdl path here
     mlp = layer.mlp
+    add_norm = fused.fast_add_rms_norm
+    if getattr(mlp, '_draft_mlp_fused', False):  # draft_mlp_pdl: this norm releases the fused MLP block early
+        from jetspec.engines.jetspec_plus_plus.kernels import fused_mlp_pdl
+        add_norm = fused_mlp_pdl.release(add_norm, site='decoder', triton_path=True)
+    normed, hidden = fold[1] if fold is not None else add_norm(
+        smallm_kn.linear(layer.self_attn.o_proj, attended), hidden, layer.post_attention_layernorm.weight,
+        layer.post_attention_layernorm.variance_epsilon)
+    if following is not None:
+        from jetspec.engines.jetspec_plus_plus.kernels.trim_jpass import finish_ready
+        ready = finish_ready(normed, hidden, mlp, following, site=site)
+        if ready is not None:
+            return ready
+    if getattr(mlp, '_draft_mlp_fused', False):
+        from jetspec.engines.jetspec_plus_plus.kernels.fused_mlp_block import deferred
+        pair = deferred(normed, hidden, mlp.gate_proj.weight, mlp.up_proj.weight, mlp.down_proj.weight,
+                        owner='decoder')
+        if pair is not None:
+            return pair
     return mlp.down_proj(fused._silu_mul_extension().silu_mul(
         *_decoder_gate_up(mlp, normed))), hidden
 
@@ -1385,6 +1413,20 @@ class DecoderCheckpointLoading:
         if kernel_enabled('decoder_single_gateup_packed', '1'):
             for layer in (*layers, *prefix_layers):
                 _prepare_decoder_gate_up(layer.mlp)
+        from jetspec.engines.jetspec_plus_plus.kernels.fused_mlp_block import prepare_layers
+        # draft_mlp_fused: the read runs 32 and 16 rows, the refresh-swap read 80 and 60
+        mlps = list({id(layer.mlp): layer.mlp for layer in (*layers, *prefix_layers)}.values())
+        if prepare_layers(run_config, mlps, (16, 32, 60, 80), owner='decoder'):
+            for mlp in mlps:
+                mlp._draft_mlp_fused = True
+        from jetspec.engines.jetspec_plus_plus.kernels import trim_jpass
+        # draft_trim_jpass: the marked MLP blocks also apply the norm that follows them (both reads)
+        trim_jpass.prepare(run_config, device, getattr(config, 'hidden_size', None))
+        from jetspec.engines.jetspec_plus_plus.kernels.adapter import trim_mlpnorm
+        # draft_trim_mlpnorm: the read's second layer folds its post-attention add+RMSNorm into its MLP block
+        trim_mlpnorm.prepare_decoder(run_config, layers, norm)
+        from jetspec.engines.jetspec_plus_plus.draft.smallm_kn import prepare_extensions
+        prepare_extensions(run_config, layers, decoder=True)
         if (device.type == 'cuda' and setting(run_config, 'engine', 'engine_settings.heads_fast', None) == '1'
                 and setting(run_config, 'engine', 'engine_settings.rows_graphs', None) == '1'):
             decoder.warm_graphs()
@@ -1968,6 +2010,12 @@ class DecoderWindowExecution:
             source = torch.cat((prefix_hidden, state['hidden']), dim=1)
         pending = None
         merged = length.is_cuda and kernel_enabled('draft_fuse_t3', '1')
+        from jetspec.engines.jetspec_plus_plus.kernels import trim_jpass
+        # draft_trim_jpass: each MLP block applies the norm after it (the next input norm, then the final norm)
+        def following(index):
+            if not trim_jpass.enabled():
+                return None
+            return self.layers[index + 1].input_layernorm if index + 1 < len(self.layers) else self.norm
         for index, layer in enumerate(self.layers):
             stored_key, stored_value = state['kv'][layer.self_attn.layer_idx]
             direct = kernel_enabled('decoder_slot_write', '1')
@@ -1991,7 +2039,8 @@ class DecoderWindowExecution:
                     stored_value[..., :front.decoder_bucket, :], length, count,
                     lanes if index == 0 else 0)
                 pending = decoder_lean_finish(
-                    layer, fused, hidden if index == 0 else hidden[:, lanes:], attended)
+                    layer, fused, hidden if index == 0 else hidden[:, lanes:], attended,
+                    following=following(index), owned=index > 0)
                 continue
             if index == 0:
                 prefix_attended = decoder_lean_attention(
@@ -2009,11 +2058,12 @@ class DecoderWindowExecution:
                 state['masks'][front.decoder_bucket])
             if index == 0:
                 attended = torch.cat((prefix_attended, window_attended), dim=1)
-                pending = decoder_lean_finish(layer, fused, hidden, attended)
+                pending = decoder_lean_finish(layer, fused, hidden, attended, following=following(index))
             else:
-                pending = decoder_lean_finish(layer, fused, hidden[:, lanes:], window_attended)
-        decoded, _ = fused.fast_add_rms_norm(*pending, self.norm.weight,
-                                             self.norm.variance_epsilon)
+                pending = decoder_lean_finish(layer, fused, hidden[:, lanes:], window_attended,
+                                              following=following(index), owned=True)
+        from jetspec.engines.jetspec_plus_plus.kernels.trim_jpass import take
+        decoded, _ = take(pending, self.norm, fused)
         decoded = decoded.reshape(-1, state['hidden'].shape[1], self.hidden_size)[0]
         return self._chain_lm_head(decoded)
 
@@ -2302,6 +2352,13 @@ class DecoderWindowExecution:
         Allocated before capture; the bucket's prefix K/V is copied in, never written."""
         if getattr(self, '_uses_shipped_state', False):
             return self._stateful_refresh_window_state(prefix_kv, bucket, rows=rows, lanes=lanes, like=like, glue=glue)
+        state = self._dense_refresh_window_state(prefix_kv, bucket, rows=rows, lanes=lanes, like=like, glue=glue)
+        if 'compact' in state:
+            from jetspec.engines.jetspec_plus_plus.draft.chain.refresh_swap import bind_compact_head
+            state['compact_head'] = bind_compact_head(self, like, rows * (lanes - 1), lanes=lanes)
+        return state
+
+    def _dense_refresh_window_state(self, prefix_kv, bucket, *, rows, lanes, like, glue):
         from jetspec.engines.jetspec_plus_plus.runtime.kernel_profiles import kernel_enabled
         if self.prefix_layers is not self.layers:
             raise ValueError('JETSPEC_REFRESH_SWAP requires the target_slice decoder '
@@ -2445,8 +2502,8 @@ class DecoderWindowExecution:
             from jetspec.engines.jetspec_plus_plus.draft.chain.refresh_swap import compact_head
             # This kernel consumes native [N,K] tiles. Seg A's [K,N] cuBLAS layout
             # is already prepared, but makes this tiled load strided on SM80.
-            return compact_head(decoded.contiguous(), self.lm_head.weight,
-                                _compact_ids, state['compact'])
+            return state.get('compact_head', compact_head)(decoded.contiguous(), self.lm_head.weight,
+                                                           _compact_ids, state['compact'])
         if _compact_ids is not None:
             # FP32 validation and CPU retain the reference head/softmax arithmetic.
             from jetspec.engines.jetspec_plus_plus.draft.chain.refresh_swap import compact_logits

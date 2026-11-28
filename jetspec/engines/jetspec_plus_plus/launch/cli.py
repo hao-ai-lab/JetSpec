@@ -21,10 +21,16 @@ RECIPES = {
         method='jetspecpp-j1r0-b16', model='qwen3-8b-release', engine='fast-sm80',
         hardware='a100-pair', benchmark='table3-gsm8k-first32'),
     ('qwen3-8b', 'j1-r1', 'fast', 'sm100'): dict(
-        method='jetspecpp-j1r1-b16-serve', model='qwen3-8b-release', engine='reference',
+        method='jetspecpp-j1r1-b16-serve', model='qwen3-8b-release', engine='qwen3-8b-draft-sm100',
         hardware='b200-pair', benchmark='gsm8k-128'),
     ('qwen3-8b', 'j1-r1', 'fast', 'sm100-aarch64'): dict(
-        method='jetspecpp-j1r1-b16-floor4', model='qwen3-8b-release', engine='reference',
+        method='jetspecpp-j1r1-b16-floor4', model='qwen3-8b-release', engine='qwen3-8b-draft-sm100',
+        hardware='gb200-pair', benchmark='gsm8k-128'),
+    ('qwen3-8b', 'j1-r1', 'fast-host', 'sm100'): dict(
+        method='jetspecpp-j1r1-b16-serve', model='qwen3-8b-release', engine='qwen3-8b-draft-sm100-host',
+        hardware='b200-pair', benchmark='gsm8k-128'),
+    ('qwen3-8b', 'j1-r1', 'fast-host', 'sm100-aarch64'): dict(
+        method='jetspecpp-j1r1-b16-floor4', model='qwen3-8b-release', engine='qwen3-8b-draft-sm100-host',
         hardware='gb200-pair', benchmark='gsm8k-128'),
     ('qwen3-8b', 'ar', 'fast', 'sm80'): 'ar-graphed',
     ('qwen3-8b', 'ar', 'fast', 'sm100'): 'ar-graphed',
@@ -60,7 +66,7 @@ DEFAULT_SCHEDULE = {('qwen3-8b', 'sm80'): 'j1-r0', ('qwen3-8b', 'sm100'): 'j1-r1
                     ('qwen3.8-27b', 'sm100-aarch64'): 'j1-r1'}
 MODELS = ('qwen3-8b', 'qwen3.8-27b')
 SCHEDULES = ('j1-r0', 'j1-r1', 'j3-r3', 'ar')
-ENGINES = ('fast',)
+ENGINES = ('fast', 'fast-host')
 
 
 def parser():
@@ -110,12 +116,6 @@ def resolve(args):
     if name is None:
         row = dict(names={k: v for k, v in entry.items() if k not in ('overrides', 'knobs')},
                    overrides=list(entry.get('overrides', ())), launch=None)
-        if row['names']['engine'] == 'reference':
-            stage_device = next((knob for knob in reversed(args.knob)
-                                 if knob.partition('=')[0] == 'JETSPEC_VERIFY_STAGE_DEVICE'), None)
-            if stage_device == 'JETSPEC_VERIFY_STAGE_DEVICE=0':
-                # Restore the host and early stages together before the runner applies the knob.
-                row['names']['engine'] = 'fast-sm100'
     else:
         rows = json.loads((ROOT / 'launch/recipe-index.json').read_text())['rows']
         row = next(row for row in rows if row['launch']['name'] == name)
@@ -131,6 +131,9 @@ def resolve(args):
         'benchmark.stop_at_eos=' + str(args.stop_at_eos == 'on').lower()]
     record = resolve_read(row['names'], overrides, root=ROOT / 'config',
                           launch=row['launch'], output=args.output_json)
+    if ((args.model, args.schedule, 'fast-host', family) in RECIPES and args.engine == 'fast'
+            and 'JETSPEC_VERIFY_STAGE_DEVICE=0' in args.knob):
+        raise SystemExit('select host verify staging with --engine fast-host')
     args._record = record
     recipe = record['recipe']
     name = name or recipe['name']

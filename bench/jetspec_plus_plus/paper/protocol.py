@@ -2,12 +2,14 @@
 import hashlib
 import json
 from pathlib import Path
+import platform
 import re
 import sys
 
 from bench.jetspec_plus_plus.dataloader import PINNED_PROMPTS, PROMPTS
 from jetspec.engines.jetspec_plus_plus.draft.method.config import canonical_json, config_hash, load
-from jetspec.engines.jetspec_plus_plus.launch import entry, runner
+from jetspec.engines.jetspec_plus_plus.launch import cli, entry, runner
+from jetspec.engines.jetspec_plus_plus.launch.draft_settings import ENGINE_PRESETS
 from jetspec.engines.jetspec_plus_plus.runtime.env import _effective
 from jetspec.engines.jetspec_plus_plus.runtime.launch_env import ENV_FIELDS, TARGET_FORWARD, environment_name
 from bench.jetspec_plus_plus.analysis.eos_stop import stop_lengths
@@ -37,7 +39,7 @@ TUNING = {
         'AR': ('target_forward', 'cuda_arch', 'ar_device', 'ar_embedgather', 'ar_width_one'),
         'DS': ('target_forward', 'cuda_arch', 'ds_draft', 'staging', 'taps', 'verify_cuts'),
         'DS-TP2': ('target_forward', 'cuda_arch', 'ds_draft', 'staging', 'taps', 'verify_cuts'),
-        'JetSpec++': ('cuda_arch', 'reference', 'staging', 'taps', 'verify_cuts'),
+        'JetSpec++': ('cuda_arch', 'reference', 'staging', 'taps', 'verify_cuts', 'qwen3-8b-draft-sm100'),
     },
     '27b': {
         'AR': ('hybrid_flashinfer',),
@@ -142,6 +144,14 @@ def verify_cut_settings(job):
     return {VERIFY_CUTS[cut]: '1' for cut in cuts}
 
 
+def sm100_host_profile():
+    machine = platform.machine()
+    if machine not in ('aarch64', 'x86_64'):
+        raise ValueError(f'unknown sm100 host machine {machine!r}; select --hardware')
+    family = cli.kernel_family('10.0', machine)
+    return 'gb200-pair' if family == 'sm100-aarch64' else 'b200-pair'
+
+
 def hardware_cuda_arch(hardware):
     profile = load(ROOT / 'config', 'hardware', hardware)
     cuda_arch = profile.get('hardware_settings', {}).get('cuda_arch')
@@ -153,16 +163,38 @@ def hardware_cuda_arch(hardware):
     return cuda_arch
 
 
-def read_record(job, output, cache_root, *, cpu_pin='auto', hardware=None):
+def validate_cuda_arch(cuda_arch):
+    if cuda_arch not in (None, '8.0', '10.0'):
+        raise ValueError(f'Table 3 supports CUDA architectures 8.0 and 10.0, got {cuda_arch!r}')
+
+
+def draft_preset(job, cuda_arch):
+    if cuda_arch is None:
+        return None
+    for name in tuning(job):
+        if ENGINE_PRESETS.get(name, {}).get('cuda_arch') == cuda_arch:
+            return name
+    return None
+
+
+def read_record(job, output, cache_root, *, cpu_pin='auto', hardware=None, cuda_arch=None):
     """Resolve the JetSpec++ composition or a sealed baseline recipe."""
     method, recipe, placement = ARMS[job['model']][job['arm']]
     groups = tuning(job)
     cut_settings = verify_cut_settings(job)
+    if cuda_arch is None and hardware is not None:
+        cuda_arch = hardware_cuda_arch(hardware)
+    validate_cuda_arch(cuda_arch)
+    if job['model'] == '8b' and hardware is None and cuda_arch == '10.0':
+        hardware = sm100_host_profile()
     if method == 'jetspecpp':
+        engine = 'fast-sm100'
+        if 'reference' in groups:
+            engine = 'fast-sm80' if cuda_arch == '8.0' else 'reference'
         names = dict(method='jetspecpp-j1r1-b16-floor4',
                      model='qwen3.8-27b-p2-cal28' if 'j3r3' in groups else 'qwen3-8b-release',
-                     engine='reference' if 'reference' in groups else 'fast-sm100',
-                     hardware=JETSPEC_DEFAULT_HARDWARE, benchmark='gsm8k-128')
+                     engine=engine, hardware='a100-pair' if engine == 'fast-sm80' else JETSPEC_DEFAULT_HARDWARE,
+                     benchmark='gsm8k-128')
         launch, overrides = None, []
         if 'j3r3' in groups:
             overrides += ['method.schedule.j=3', 'method.schedule.r=3']
@@ -178,7 +210,6 @@ def read_record(job, output, cache_root, *, cpu_pin='auto', hardware=None):
             for field in ('hybrid_fused_norm', 'hybrid_fast_snapshot'):
                 value = row['environment'].get(environment_name('engine', 'engine_settings.' + field), '0')
                 overrides.append(f'engine.engine_settings.{field}={json.dumps(value)}')
-    cuda_arch = hardware_cuda_arch(hardware) if hardware is not None else None
     engine_settings = {**baseline_settings(job), **cut_settings,
                        **verify_staging_overrides(job, cuda_arch),
                        **completed_taps_settings(job)}
@@ -187,8 +218,11 @@ def read_record(job, output, cache_root, *, cpu_pin='auto', hardware=None):
         engine_settings.update(WIDTH_ONE_AR)
     overrides += [f'engine.engine_settings.{setting_field(name)}={json.dumps(value)}'
                   for name, value in engine_settings.items()]
+    if preset := draft_preset(job, cuda_arch):
+        names = dict(names, engine=preset)
     if hardware is not None:
         names = dict(names, hardware=hardware)
+    if cuda_arch is not None:
         overrides.append('hardware.hardware_settings.cuda_arch=' + json.dumps(cuda_arch))
     overrides += ['hardware.placement=' + json.dumps(placement),
                   'hardware.devices=' + json.dumps(list(range(gpus(job['model'], job['arm'])))),
@@ -311,7 +345,8 @@ def validate_coverage(receipts, arm, dataset, model=None):
     return sorted(indices)
 
 
-def eos_region_events(outputs, metrics, text, tokens, eos, indices, capacity_total):
+def eos_region_events(outputs, metrics, text, tokens, eos, indices, capacity_total, *,
+                      late_candidate_keys=(), draft_host_fast=False):
     """Use the EOS reducer's prefill-excluded credit frontier for every event."""
     stops = [max(0, n-1) for n in stop_lengths(outputs, eos, tokens=tokens)]
     records = metrics.get('jetspec_round_records', [])
@@ -354,18 +389,10 @@ def eos_region_events(outputs, metrics, text, tokens, eos, indices, capacity_tot
         progress[index] += int(record['accepted_len'])
     assert counts['ar_steps_inside_eos'] + counts['ar_steps_after_eos'] == metrics['jetspec_ar_steps'], 'AR_EVENT_ALIGNMENT'
     assert sum(bool(r.get('chain_redraft_timeout')) for r in records) == metrics.get('jetspec_chain_redraft_missing', 0), 'REDRAFT_EVENT_ALIGNMENT'
-    active = None
-    phased = 'SERVE_READ_PHASE_START ' in text
-    capacity = []
-    for line in text.splitlines():
-        if line.startswith('SERVE_READ_PHASE_START '):
-            active = line.split(' ', 1)[1]
-        elif line.startswith('SERVE_READ_PHASE_END '):
-            active = None
-        elif 'CHAIN_FALLBACK ' in line and (not phased or active == 'measured'):
-            row, _ = json.JSONDecoder().raw_decode(line.split('CHAIN_FALLBACK ', 1)[1])
-            if row['reason'] == 'capacity':
-                capacity.append(row)
+    publication_keys = runner.chain_late_publication_keys(metrics, late_candidate_keys,
+                                                         draft_host_fast=draft_host_fast)
+    fallbacks = runner.chain_phase_records(text, 'CHAIN_FALLBACK ', late_candidate_keys=publication_keys)
+    capacity = [row for row in fallbacks if row['reason'] == 'capacity']
     assert len(capacity) == capacity_total, 'CAPACITY_EVENT_ALIGNMENT'
     for row in capacity:
         location = locations.get((row['seq_id'], row['round']))
@@ -406,7 +433,7 @@ class ReadSettingsMismatch(ValueError):
 
 
 def validate_saved_plan(saved, requested):
-    for key in ('model', 'dataset', 'arm', 'offset', 'devices', 'hardware_profile'):
+    for key in ('model', 'dataset', 'arm', 'offset', 'devices', 'hardware_profile', 'tuned_draft'):
         if saved.get(key) != requested.get(key):
             raise ReadSettingsMismatch(f"saved plan {key}={saved.get(key)!r}, requested {requested.get(key)!r}")
     if set(saved.get('verify_cuts', ())) != set(requested.get('verify_cuts', ())):
@@ -445,6 +472,9 @@ def validate_read_settings(campaign, job, record, *, cuda_arch=None):
         names.add('JETSPEC_AR_VERIFY_DEVICE')
     elif job['arm'] == 'JetSpec++':
         names.update(REFERENCE_STAGING)
+        for preset in ENGINE_PRESETS.values():
+            names.update(environment_name('engine', 'engine_settings.' + field)
+                         for field in preset.get('engine_settings', ()))
     if job['arm'] in VERIFY_DEVICE and 'staging' not in tuning(job):
         names.update((*REFERENCE_STAGING, VERIFY_DEVICE[job['arm']], 'SSD_ATTENTION_BACKEND'))
     for name in sorted(names):
@@ -457,6 +487,48 @@ def validate_read_settings(campaign, job, record, *, cuda_arch=None):
         validate_verify_cuts(job, env, settings)
     except AssertionError as error:
         raise ReadSettingsMismatch(str(error)) from error
+
+
+# Decline reasons that mean the device, the library or an error, not a shape outside a kernel's table.
+DEVICE_DECLINE = re.compile(r'sm_count|lt_version|lt_status_\d+|capability|no_cuda|Error|Exception|import')
+
+
+def validate_draft_launches(text, settings):
+    """Require positive runtime evidence for each planned draft launch setting.
+
+    Each kernel declines the shapes outside its qualification table by design (for example a 15-row query); those
+    site declines stay in the log. A decline whose reason names the device, the library version or an error means
+    that the run did not compute what its plan says, and invalidates the read.
+    """
+    from jetspec.engines.jetspec_plus_plus.runtime.read_log import log_lines
+
+    # These settings report their runtime decision after load or graph capture.
+    expected = {name for name in (
+        'draft_mlp_fused', 'draft_mlp_tail', 'draft_mlp_pdl', 'draft_mlp_tile_kn',
+        'draft_trim_mlpnorm', 'draft_trim_adapter', 'draft_trim_jpass', 'draft_prelaunch_device',
+        'draft_smallm_kn', 'draft_smallm_slab', 'draft_adapter_qk_batched', 'draft_select_bound',
+        'adapter_direct_attention',
+    ) if settings.get(name) == '1'}
+    engaged = set()
+    for line in log_lines(text):
+        kind, _, payload = line.partition(' ')
+        if kind not in ('TRIM_DECLINED', 'TRIM_ENGAGED'):
+            continue
+        fields = dict(word.split('=', 1) for word in payload.split() if '=' in word)
+        setting = fields.get('setting', '')
+        if settings.get(setting) != '1':
+            continue
+        expected.add(setting)
+        reasons = ' '.join(fields.get(key, '') for key in ('reason', 'declined', 'declines'))
+        if 'record_failed' in fields or DEVICE_DECLINE.search(reasons):
+            raise ReadSettingsMismatch(f'plan enables {setting}, read reported {line}')
+        if kind == 'TRIM_ENGAGED':
+            sites = any(fields.get(key) not in (None, '', 'none') for key in ('sites', 'site', 'kernels'))
+            counts = (fields.get(key, '') for key in ('count', 'shapes', 'weights'))
+            if sites or any(value.isdecimal() and int(value) > 0 for value in counts):
+                engaged.add(setting)
+    if missing := expected - engaged:
+        raise ReadSettingsMismatch('missing positive draft launch records for ' + ', '.join(sorted(missing)))
 
 
 def validate_read(output, log, job, prompts, original, record, *, campaign=None, cuda_arch=None):
@@ -493,6 +565,8 @@ def validate_read(output, log, job, prompts, original, record, *, campaign=None,
     assert len(raw['outputs']) == 32
     assert all(1 <= len(row['token_ids']) <= 2048 for row in raw['outputs'])
     text = log.read_text()
+    if job['arm'] == 'JetSpec++':
+        validate_draft_launches(text, record['config']['engine']['engine_settings'])
     assert 'SERVE_READ_COMPLETE' in text and 'Traceback (most recent call last)' not in text
     assert not re.search(r'HYBRID_VERIFY_LOGIT_AUDIT .*violations=[1-9]', text), 'AUDIT_VIOLATION'
     measured = campaign['reads'][0]['measured']
@@ -527,7 +601,9 @@ def validate_read(output, log, job, prompts, original, record, *, campaign=None,
         # Both presets keep device verify. JETSPEC_VERIFY_REFERENCE=1 selects host verify.
         assert env.get('JETSPEC_VERIFY_REFERENCE', '0') == '0', 'HOST_VERIFY_REFUSED'
         receipt.update(eos_region_events(raw['outputs'], metrics, text, 2048, eos, indices,
-                                         measured['chain']['capacity_fallback']))
+                                         measured['chain']['capacity_fallback'],
+                                         late_candidate_keys=runner.chain_late_candidate_keys(metrics, env),
+                                         draft_host_fast=env.get('JETSPEC_DRAFT_HOST_FAST') == '1'))
         assert receipt['ar_steps_inside_eos'] == 0, 'NONZERO_AR_STEPS_INSIDE_EOS'
         assert receipt['capacity_fallback_inside_eos'] == 0, 'CAPACITY_FALLBACK_INSIDE_EOS'
     return receipt

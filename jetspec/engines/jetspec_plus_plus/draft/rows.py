@@ -17,9 +17,11 @@ from types import SimpleNamespace
 from jetspec.engines.jetspec_plus_plus.runtime.env import context_append_enabled
 from jetspec.engines.jetspec_plus_plus.runtime.config_values import config_values
 from jetspec.engines.jetspec_plus_plus.runtime.launch_env import environment_name
+from jetspec.engines.jetspec_plus_plus.runtime.read_log import write_log_line
 
 try:
     import torch
+    from jetspec.engines.jetspec_plus_plus.draft import smallm_kn
     from torch import nn
     from jetspec.engines.jetspec_plus_plus.models.target_linear import DraftLinear, draft_linear
     from transformers.integrations.sdpa_attention import sdpa_attention_forward
@@ -832,7 +834,7 @@ class RowDraftHead(nn.Module):
                 and config_values(run_config).get('engine.engine_settings.hybrid_context_dirty', '0') != '1') or packed is None:
             return False
         weight, bias, norms, width = packed
-        projected = draft_linear(hidden, weight, bias)
+        projected = draft_linear(hidden, smallm_kn.weight_for(weight, hidden), bias)
         if source_rows is not None:
             projected = projected.index_select(0, source_rows)
             hidden = hidden.index_select(0, source_rows)
@@ -965,10 +967,23 @@ class RowDraftHead(nn.Module):
         # Each layer's closing residual add is deferred into the next norm's
         # add+norm kernel (the add is the same bf16 sum, the norm the same kernel).
         pending = None
-        for layer, cache in zip(self.head.layers, self.kv):
+        # draft_mlp_fused: the fused block also returns the next norm's output (`ready`)
+        fused_mlp = None
+        mlp_norm = fused.fast_add_rms_norm
+        if lean and getattr(self.head, '_draft_mlp_fused', False):
+            from jetspec.engines.jetspec_plus_plus.kernels import fused_mlp_block as fused_mlp
+            # draft_mlp_pdl: the post-attention norm before each fused MLP block releases it early
+            from jetspec.engines.jetspec_plus_plus.kernels import fused_mlp_pdl
+            mlp_norm = fused_mlp_pdl.release(mlp_norm, site='rows', triton_path=True)
+        ready = None
+        layers = self.head.layers
+        for index, (layer, cache) in enumerate(zip(layers, self.kv)):
             attn = layer.self_attn
             nh, nkv, hd = attn.config.num_attention_heads, attn.config.num_key_value_heads, attn.head_dim
-            if pending is None:
+            if ready is not None:
+                normalized, hidden = ready
+                ready = None
+            elif pending is None:
                 if first_normalized is not None:
                     normalized = first_normalized
                     first_normalized = None
@@ -981,7 +996,7 @@ class RowDraftHead(nn.Module):
             residual = hidden
             if hasattr(attn, '_fused_qkv'):
                 weight, bias, widths = attn._fused_qkv
-                packed = draft_linear(normalized, weight, bias)
+                packed = draft_linear(normalized, smallm_kn.weight_for(weight, normalized), bias)
                 qp, kp, vp = packed.split(widths, dim=-1)
                 projected_kv = (kp, vp if lean else vp.contiguous())
             else:
@@ -1004,25 +1019,42 @@ class RowDraftHead(nn.Module):
                 self._kv_into_cache(fused, attn, normalized, cos, sin, cache, layout.noise_slots,
                                     self.noise_span, projected_kv, lean=lean)
             output = self._attention(q, cache, attn)
-            update = attn.o_proj(output.reshape(rows, nh * hd))
+            update = smallm_kn.linear(attn.o_proj, output.reshape(rows, nh * hd))
             if layer.drafter_mlp:
-                normalized, hidden = fused.fast_add_rms_norm(
+                normalized, hidden = mlp_norm(
                     update, residual, layer.post_attention_layernorm.weight,
                     layer.post_attention_layernorm.variance_epsilon)
                 if lean:
                     mlp = layer.mlp
-                    if gate_up_pack:
-                        weight, bias, widths = mlp._j0_gate_up_packed
-                        gate, up = draft_linear(normalized, weight, bias).split(widths, dim=-1)
+                    if fused_mlp is not None:
+                        following = (layers[index + 1].input_layernorm if index + 1 < len(layers)
+                                     else self.head.norm)
+                        ready = fused_mlp.mlp_block(
+                            normalized, hidden, mlp.gate_proj.weight, mlp.up_proj.weight,
+                            mlp.down_proj.weight, following.weight, following.variance_epsilon,
+                            owner='rows')
+                        from jetspec.engines.jetspec_plus_plus.kernels import trim_jpass
+                        if trim_jpass.enabled():
+                            # draft_trim_jpass: record whether this block served the next norm
+                            trim_jpass.note('jpass_next_norm', ready is not None,
+                                            None if ready is not None else trim_jpass.decline_reason(rows))
+                    if ready is not None:
+                        pending = None
                     else:
-                        gate = mlp.gate_proj(normalized)
-                        up = mlp.up_proj(normalized)
-                    pending = (mlp.down_proj(fused._silu_mul_extension().silu_mul(gate, up)), hidden)
+                        if gate_up_pack:
+                            weight, bias, widths = mlp._j0_gate_up_packed
+                            gate, up = draft_linear(normalized, weight, bias).split(widths, dim=-1)
+                        else:
+                            gate = mlp.gate_proj(normalized)
+                            up = mlp.up_proj(normalized)
+                        pending = (mlp.down_proj(fused._silu_mul_extension().silu_mul(gate, up)), hidden)
                 else:
                     pending = (layer.mlp(normalized), hidden)
             else:
                 pending = (update, residual)
-        if pending is None:
+        if ready is not None:
+            output = ready[0]
+        elif pending is None:
             output = fused.fast_rms_norm(hidden, self.head.norm.weight, self.head.norm.variance_epsilon)
         else:
             output, _ = fused.fast_add_rms_norm(*pending, self.head.norm.weight, self.head.norm.variance_epsilon)
@@ -1216,6 +1248,11 @@ class BucketRowDraftHead(RowDraftHead):
             for layer in head.layers:
                 if layer.drafter_mlp:
                     prepare_j0_gate_up(layer.mlp)
+        if not getattr(head, '_draft_mlp_fused', False):
+            from jetspec.engines.jetspec_plus_plus.kernels.fused_mlp_block import prepare_layers
+            # draft_mlp_fused: J passes run at R * 16 = 64 rows, the miss redraft at 16
+            head._draft_mlp_fused = prepare_layers(
+                run_config, [layer.mlp for layer in head.layers if layer.drafter_mlp], (16, 64), owner='rows')
         self.flat = bool(flat)
         self.F, self.R = F, row_capacity or H*F
         parameter=next(head.parameters())
@@ -1496,7 +1533,7 @@ class BucketRowDraftHead(RowDraftHead):
             hidden, cos, sin = staged
         if rows_pass_fused(hidden, run_config=self.run_config):
             fused = fused_kernels()
-            state = fused.fast_rms_norm(self.head.fc(hidden),
+            state = fused.fast_rms_norm(smallm_kn.linear(self.head.fc, hidden),
                                         self.head.hidden_norm.weight,
                                         self.head.hidden_norm.variance_epsilon)
             if not self._context_into_cache(
@@ -2040,7 +2077,7 @@ class FastBucketRowDraftHead(BucketRowDraftHead):
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph): step()
             self._graphs[name] = graph
-            print(f'W256_HOST_CAPTURE phase={name} H={self.H} F={self.F} rows={self.R} prefix={self.P} dirty={self.dirty_order.numel()} ms={(time.perf_counter()-started)*1000:.3f}', flush=True)
+            write_log_line(f'W256_HOST_CAPTURE phase={name} H={self.H} F={self.F} rows={self.R} prefix={self.P} dirty={self.dirty_order.numel()} ms={(time.perf_counter()-started)*1000:.3f}')
         self._graphs[name].replay()
 
     def refresh_incremental(self):

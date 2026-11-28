@@ -107,6 +107,26 @@
       "E04_WORK_BASE": "engine_settings.work_base",
       "E04_WORK_SERVE": "engine_settings.work_serve",
       "JETSPEC_ADAPTER_EW_FUSED": "engine_settings.adapter_ew_fused",
+      "JETSPEC_ADAPTER_DIRECT_ATTENTION": "engine_settings.adapter_direct_attention",
+      "JETSPEC_ADAPTER_W5_APPEND_NORM": "engine_settings.adapter_w5_append_norm",
+      "JETSPEC_ADAPTER_W5_APPEND_CACHE": "engine_settings.adapter_w5_append_cache",
+      "JETSPEC_ADAPTER_REFRESH_POST_NORM": "engine_settings.adapter_refresh_post_norm",
+      "JETSPEC_DRAFT_MLP_FUSED": "engine_settings.draft_mlp_fused",
+      "JETSPEC_DRAFT_MLP_PDL": "engine_settings.draft_mlp_pdl",
+      "JETSPEC_DRAFT_MLP_TILE_KN": "engine_settings.draft_mlp_tile_kn",
+      "JETSPEC_DRAFT_MLP_TAIL": "engine_settings.draft_mlp_tail",
+      "JETSPEC_DRAFT_TRIM_ADAPTER": "engine_settings.draft_trim_adapter",
+      "JETSPEC_DRAFT_ADAPTER_QK_BATCHED": "engine_settings.draft_adapter_qk_batched",
+      "JETSPEC_DRAFT_SMALLM_KN": "engine_settings.draft_smallm_kn",
+      "JETSPEC_DRAFT_SMALLM_SLAB": "engine_settings.draft_smallm_slab",
+      "JETSPEC_DRAFT_SELECT_BOUND": "engine_settings.draft_select_bound",
+      "JETSPEC_DRAFT_SELECT_BOUND_B1R_ONLY": "engine_settings.draft_select_bound_b1r_only",
+      "JETSPEC_DRAFT_TRIM_JPASS": "engine_settings.draft_trim_jpass",
+      "JETSPEC_DRAFT_TRIM_HOST": "engine_settings.draft_trim_host",
+      "JETSPEC_DRAFT_TRIM_HOST_PROFILE": "engine_settings.draft_trim_host_profile",
+      "JETSPEC_DRAFT_HOST_FAST": "engine_settings.draft_host_fast",
+      "JETSPEC_DRAFT_PRELAUNCH_DEVICE": "engine_settings.draft_prelaunch_device",
+      "JETSPEC_DRAFT_TRIM_MLPNORM": "engine_settings.draft_trim_mlpnorm",
       "JETSPEC_ADAPTER_FUSE_CHECK": "engine_settings.adapter_fuse_check",
       "JETSPEC_ADAPTER_GEMM_TUNE": "engine_settings.adapter_gemm_tune",
       "JETSPEC_DRAFT_FUSE_T1": "engine_settings.draft_fuse_t1",
@@ -243,6 +263,11 @@
       "JETSPEC_CHAIN_MISS_REDRAFT_MAX_MS": "engine_settings.chain_miss_redraft_max_ms",
       "JETSPEC_CHAIN_MR_GLUE_LEAN": "engine_settings.chain_mr_glue_lean",
       "JETSPEC_CHAIN_POST_LEAN": "engine_settings.chain_post_lean",
+      "JETSPEC_CHAIN_FENCE_FREE": "engine_settings.chain_fence_free",
+      "JETSPEC_CHAIN_WAIT_LEAN": "engine_settings.chain_wait_lean",
+      "JETSPEC_CHAIN_MISS_FINISH_LATE": "engine_settings.chain_miss_finish_late",
+      "JETSPEC_CHAIN_BUCKET_AHEAD": "engine_settings.chain_bucket_ahead",
+      "engine.engine_settings.chain_segment_events": "engine_settings.chain_segment_events",
       "JETSPEC_CHAIN_PREPOST": "engine_settings.chain_prepost",
       "JETSPEC_CHAIN_PREPOST_TIMING": "engine_settings.chain_prepost_timing",
       "JETSPEC_CHAIN_PUBLISH_FUSED": "engine_settings.chain_publish_fused",
@@ -279,6 +304,7 @@
       "JETSPEC_DECODER_PREFETCH": "engine_settings.decoder_prefetch",
       "JETSPEC_DECODER_PREFIX_MERGE": "engine_settings.decoder_prefix_merge",
       "JETSPEC_DECODER_QKV_FUSED": "engine_settings.decoder_qkv_fused",
+      "JETSPEC_DECODER_REFRESH_HEAD_GEMM": "engine_settings.decoder_refresh_head_gemm",
       "JETSPEC_DECODER_SELECT_RADIX": "engine_settings.decoder_select_radix",
       "JETSPEC_DECODER_SINGLE_GATEUP_PACKED": "engine_settings.decoder_single_gateup_packed",
       "JETSPEC_DECODER_SLOT_WRITE": "engine_settings.decoder_slot_write",
@@ -362,6 +388,8 @@
       "JETSPEC_OUTCOME_PREPOST_NO_ACK": "engine_settings.outcome_prepost_no_ack",
       "JETSPEC_OUTCOME_WIRE_RING": "engine_settings.outcome_wire_ring",
       "JETSPEC_PAIR_OUTCOME_PUSH": "engine_settings.pair_outcome_push",
+      "JETSPEC_PAIR_CANDIDATE_DEVICE": "engine_settings.pair_candidate_device",
+      "JETSPEC_PAIR_REFRESH_WHILE_WAITING": "engine_settings.pair_refresh_while_waiting",
       "JETSPEC_PAIR_OUTCOME_PUSH_CHECK": "engine_settings.pair_outcome_push_check",
       "JETSPEC_PASS_LOOP_DEVICE": "engine_settings.pass_loop_device",
       "JETSPEC_PERSEQ": "engine_settings.perseq",
@@ -486,6 +514,11 @@
       "JETSPEC_VERIFY_PRESTAGE_MIXED": "engine_settings.verify_prestage_mixed",
       "JETSPEC_VERIFY_PRESTAGE_MIXED_CHECK": "engine_settings.verify_prestage_mixed_check",
       "JETSPEC_VERIFY_PUBLISH_FIRST": "engine_settings.verify_publish_first",
+      "JETSPEC_VERIFY_OVERLAP_BOOKKEEPING": "engine_settings.verify_overlap_bookkeeping",
+      "JETSPEC_VERIFY_N1_FASTLOOP": "engine_settings.verify_n1_fastloop",
+      "JETSPEC_VERIFY_LAUNCH_AHEAD": "engine_settings.verify_launch_ahead",
+      "JETSPEC_VERIFY_PLAN_TABLE": "engine_settings.verify_plan_table",
+      "JETSPEC_VERIFY_ROUND_LEAN": "engine_settings.verify_round_lean",
       "JETSPEC_VERIFY_RECORD_LATE": "engine_settings.verify_record_late",
       "JETSPEC_VERIFY_REFERENCE": "engine_settings.verify_reference",
       "JETSPEC_VERIFY_SELECT_HOST": "engine_settings.verify_select_host",
@@ -611,6 +644,10 @@
     }
   },
   "semantic": {
+    "engine.engine_settings.chain_segment_events": [
+      "engine.engine_settings.chain_segment_events",
+      "string"
+    ],
     "method.block_size": [
       "JETSPEC_DRAFTS",
       "minus_one"
@@ -697,6 +734,12 @@
       "JETSPEC_VERIFY_PRESTAGE_MIXED": "0",
       "JETSPEC_VERIFY_OUTCOME_FUSED": "0",
       "JETSPEC_VERIFY_PUBLISH_FIRST": "0",
+      "JETSPEC_VERIFY_OVERLAP_BOOKKEEPING": "0",
+      "JETSPEC_VERIFY_N1_FASTLOOP": "0",
+      "JETSPEC_VERIFY_LAUNCH_AHEAD": "0",
+      "JETSPEC_VERIFY_PLAN_TABLE": "0",
+      "JETSPEC_VERIFY_ROUND_LEAN": "0",
+      "JETSPEC_PAIR_CANDIDATE_DEVICE": "0",
       "JETSPEC_OUTCOME_PACK_PRESYNC": "0",
       "JETSPEC_CANDIDATE_RECV_AHEAD": "0"
     }
@@ -2702,6 +2745,14 @@
         "reader": "serve",
         "note": "enqueue preposted NCCL outcomes without the redundant host receive-ready get"
       },
+      "JETSPEC_PAIR_CANDIDATE_DEVICE": {
+        "name": "JETSPEC_PAIR_CANDIDATE_DEVICE",
+        "kind": "flag",
+        "default": "0",
+        "allowed": ["0", "1"],
+        "reader": "serve",
+        "note": "publish the packed candidate into the target launch-ahead slab"
+      },
       "JETSPEC_PAIR_OUTCOME_PUSH": {
         "name": "JETSPEC_PAIR_OUTCOME_PUSH",
         "kind": "flag",
@@ -2712,6 +2763,14 @@
         ],
         "reader": "serve",
         "note": ""
+      },
+      "JETSPEC_PAIR_REFRESH_WHILE_WAITING": {
+        "name": "JETSPEC_PAIR_REFRESH_WHILE_WAITING",
+        "kind": "flag",
+        "default": "0",
+        "allowed": ["0", "1"],
+        "reader": "serve",
+        "note": "refresh candidate retirement only while waiting for the pushed outcome"
       },
       "JETSPEC_HYBRID_PAIR": {
         "name": "JETSPEC_HYBRID_PAIR",
@@ -2866,6 +2925,46 @@
         ],
         "reader": "serve",
         "note": ""
+      },
+      "JETSPEC_VERIFY_OVERLAP_BOOKKEEPING": {
+        "name": "JETSPEC_VERIFY_OVERLAP_BOOKKEEPING",
+        "kind": "flag",
+        "default": "0",
+        "allowed": ["0", "1"],
+        "reader": "serve",
+        "note": "defer N=1 target bookkeeping until the next verify replay"
+      },
+      "JETSPEC_VERIFY_N1_FASTLOOP": {
+        "name": "JETSPEC_VERIFY_N1_FASTLOOP",
+        "kind": "flag",
+        "default": "0",
+        "allowed": ["0", "1"],
+        "reader": "serve",
+        "note": "reuse the scheduled row and device-verify dispatch in steady N=1 decode"
+      },
+      "JETSPEC_VERIFY_LAUNCH_AHEAD": {
+        "name": "JETSPEC_VERIFY_LAUNCH_AHEAD",
+        "kind": "flag",
+        "default": "0",
+        "allowed": ["0", "1"],
+        "reader": "serve",
+        "note": "queue the next JetSpec++ pair verify from the device outcome"
+      },
+      "JETSPEC_VERIFY_PLAN_TABLE": {
+        "name": "JETSPEC_VERIFY_PLAN_TABLE",
+        "kind": "flag",
+        "default": "0",
+        "allowed": ["0", "1"],
+        "reader": "serve",
+        "note": "choose the reserved-page target plan from the device committed length"
+      },
+      "JETSPEC_VERIFY_ROUND_LEAN": {
+        "name": "JETSPEC_VERIFY_ROUND_LEAN",
+        "kind": "flag",
+        "default": "0",
+        "allowed": ["0", "1"],
+        "reader": "serve",
+        "note": "trim host bookkeeping and plan allocation on launch-ahead rounds"
       },
       "JETSPEC_CHAIN_CMD_LOCAL_COUNTER": {
         "name": "JETSPEC_CHAIN_CMD_LOCAL_COUNTER",
@@ -3561,6 +3660,58 @@
         "reader": "serve",
         "note": ""
       },
+      "JETSPEC_CHAIN_FENCE_FREE": {
+        "name": "JETSPEC_CHAIN_FENCE_FREE",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": ""
+      },
+      "JETSPEC_CHAIN_WAIT_LEAN": {
+        "name": "JETSPEC_CHAIN_WAIT_LEAN",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": ""
+      },
+      "JETSPEC_CHAIN_MISS_FINISH_LATE": {
+        "name": "JETSPEC_CHAIN_MISS_FINISH_LATE",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": ""
+      },
+      "JETSPEC_CHAIN_BUCKET_AHEAD": {
+        "name": "JETSPEC_CHAIN_BUCKET_AHEAD",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": ""
+      },
+      "engine.engine_settings.chain_segment_events": {
+        "name": "engine.engine_settings.chain_segment_events",
+        "kind": "int",
+        "default": "0",
+        "allowed": null,
+        "reader": "serve",
+        "note": "Record CUDA segment timings every Nth steady draft chain round; 0 disables sampling"
+      },
       "JETSPEC_CHAIN_PREPOST": {
         "name": "JETSPEC_CHAIN_PREPOST",
         "kind": "flag",
@@ -3763,6 +3914,17 @@
         ],
         "reader": "serve",
         "note": ""
+      },
+      "JETSPEC_DECODER_REFRESH_HEAD_GEMM": {
+        "name": "JETSPEC_DECODER_REFRESH_HEAD_GEMM",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": "Use a dense BF16 GEMM and compact reduction for refresh heads with at most 120 rows"
       },
       "JETSPEC_DECODER_PREFIX_MERGE": {
         "name": "JETSPEC_DECODER_PREFIX_MERGE",
@@ -4955,6 +5117,226 @@
         ],
         "reader": "serve",
         "note": ""
+      },
+      "JETSPEC_ADAPTER_DIRECT_ATTENTION": {
+        "name": "JETSPEC_ADAPTER_DIRECT_ATTENTION",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": "SM100 BF16 adapter query and refresh attention on small row counts"
+      },
+      "JETSPEC_DRAFT_MLP_FUSED": {
+        "name": "JETSPEC_DRAFT_MLP_FUSED",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": "SM100 BF16 8B draft MLP blocks as one fused CuTe DSL launch at 16 and 64 rows"
+      },
+      "JETSPEC_DRAFT_MLP_PDL": {
+        "name": "JETSPEC_DRAFT_MLP_PDL",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": "SM100 BF16 8B draft: each fused MLP block launches with PDL behind a PDL post-attention add+RMSNorm"
+      },
+      "JETSPEC_DRAFT_MLP_TILE_KN": {
+        "name": "JETSPEC_DRAFT_MLP_TILE_KN",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": "SM100 BF16 8B draft: K-major 256 by 128 weight tiles for the PDL fused MLP block"
+      },
+      "JETSPEC_DRAFT_MLP_TAIL": {
+        "name": "JETSPEC_DRAFT_MLP_TAIL",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": "SM100 BF16 8B draft: reduced-tail fused MLP block (8-warp vectorized tail, Cluster DSM, seg 12/16, K-major pages for PDL and prenorm)"
+      },
+      "JETSPEC_DRAFT_TRIM_ADAPTER": {
+        "name": "JETSPEC_DRAFT_TRIM_ADAPTER",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": "SM100 BF16 8B adapter query and refresh: each fused MLP block also normalizes for the next layer"
+      },
+      "JETSPEC_DRAFT_ADAPTER_QK_BATCHED": {
+        "name": "JETSPEC_DRAFT_ADAPTER_QK_BATCHED",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": "SM100 BF16 8B adapter W5 stream cache writes and attention Q norm and rotary"
+      },
+      "JETSPEC_DRAFT_SMALLM_KN": {
+        "name": "JETSPEC_DRAFT_SMALLM_KN",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": "SM100 BF16 8B draft: K by N weight copies for the small-row attention, fc and context K,V projections"
+      },
+      "JETSPEC_DRAFT_SMALLM_SLAB": {
+        "name": "JETSPEC_DRAFT_SMALLM_SLAB",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": "SM100 BF16 8B draft: column-slab weight packs and measured cuBLASLt plans for the small-row adapter, row head and decoder projections"
+      },
+      "JETSPEC_DRAFT_SELECT_BOUND": {
+        "name": "JETSPEC_DRAFT_SELECT_BOUND",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": "SM100 BF16 8B draft: bound the anchor offer scan using chunk maxima"
+      },
+      "JETSPEC_DRAFT_SELECT_BOUND_B1R_ONLY": {
+        "name": "JETSPEC_DRAFT_SELECT_BOUND_B1R_ONLY",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": "SM100 BF16 8B draft: keep draft_select_bound on B1r 60-row refresh only and skip A_inc chunk_bound to avoid the _post 8192-key fallback"
+      },
+      "JETSPEC_DRAFT_TRIM_JPASS": {
+        "name": "JETSPEC_DRAFT_TRIM_JPASS",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": "SM100 BF16 8B decoder reads: each decoder MLP block also applies the norm after it"
+      },
+      "JETSPEC_DRAFT_TRIM_HOST": {
+        "name": "JETSPEC_DRAFT_TRIM_HOST",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": "Chain draft records buffered to the request end and per-round host lookups memoized"
+      },
+      "JETSPEC_DRAFT_HOST_FAST": {
+        "name": "JETSPEC_DRAFT_HOST_FAST",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": "Draft-side host fast path: immediate prelaunched A launch, split P sync from freeze copies, async candidate store publish, deferred slot release, fast key snapshot, and tight outcome loop"
+      },
+      "JETSPEC_DRAFT_TRIM_HOST_PROFILE": {
+        "name": "JETSPEC_DRAFT_TRIM_HOST_PROFILE",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": "Chain draft host stamps from the inbox return to the P publish (DRAFT_HOST_STAMPS)"
+      },
+      "JETSPEC_DRAFT_PRELAUNCH_DEVICE": {
+        "name": "JETSPEC_DRAFT_PRELAUNCH_DEVICE",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": "Chain hit rounds launch segment A first: A gathers the pushed outcome slot on the device"
+      },
+      "JETSPEC_DRAFT_TRIM_MLPNORM": {
+        "name": "JETSPEC_DRAFT_TRIM_MLPNORM",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": "SM100 BF16 8B adapter query (16 rows, the in-stream layers) and decoder read (its second layer): the O-projection adds the residual and the fused MLP block applies the post-attention norm; the 64-row adapter refresh keeps its launches"
+      },
+      "JETSPEC_ADAPTER_W5_APPEND_NORM": {
+        "name": "JETSPEC_ADAPTER_W5_APPEND_NORM",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": "SM100 BF16 packed prefix-append and query norms for W5"
+      },
+      "JETSPEC_ADAPTER_W5_APPEND_CACHE": {
+        "name": "JETSPEC_ADAPTER_W5_APPEND_CACHE",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": "SM100 BF16 W5 prefix cache writes folded into table-backed QK"
+      },
+      "JETSPEC_ADAPTER_REFRESH_POST_NORM": {
+        "name": "JETSPEC_ADAPTER_REFRESH_POST_NORM",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": "SM100 BF16 fused residual add and post-attention norm for refresh"
       },
       "JETSPEC_ADAPTER_GEMM_TUNE": {
         "name": "JETSPEC_ADAPTER_GEMM_TUNE",

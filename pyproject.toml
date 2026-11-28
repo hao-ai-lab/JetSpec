@@ -51,4 +51,5 @@ include = ["jetspec*"]
 "jetspec.engines.jetspec_plus_plus" = [
     "README.md", "config/*.json", "artifacts/*.json",
     "launch/*.json", "draft/method/*.json", "draft/policies/*.json", "runtime/launch_env.json",
+    "kernels/smallm_slab.cpp",
 ]

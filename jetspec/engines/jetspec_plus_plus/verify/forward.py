@@ -330,6 +330,9 @@ class TargetRunner(ModelRunner):
                         gv["block_tables"][:bs], qo_indptr=cu, graph_batch_size=bs,
                         static_q_len=count if bs == 1 else None,
                         static_kv_pages=1 if bs == 1 else None, causal_only=True)
+                    if (bs == 1 and count == width and not self.is_draft and self.config.jetspec
+                            and setting(self, 'engine.engine_settings.verify_plan_table', '0') == '1'):
+                        self._verify_plan_table_capture_info = tuple(causal._plan_info)
                 try:
                     if stateful:
                         self._state_slots = gv['state_slots'][:bs]
@@ -518,6 +521,9 @@ class TargetRunner(ModelRunner):
     @torch.inference_mode()
     def run_jetspec_mixed_device(self, seq: Sequence, proposals: torch.Tensor, full: bool):
         """Replay the N=1 mixed graph from device proposal IDs and static widths."""
+        launch = getattr(self, '_launch_ahead', None)
+        if launch is not None and launch.pending is not None:
+            return launch.consume(seq, full)
         from jetspec.engines.jetspec_plus_plus.models.state import has_state
         from jetspec.engines.jetspec_plus_plus.serving.settings import setting
         from jetspec.engines.jetspec_plus_plus.wire.hybrid import eager_pair
@@ -666,6 +672,9 @@ class TargetRunner(ModelRunner):
                         graph_batch_size=1, static_q_len=width, static_kv_pages=pages,
                         static_kv_indptr=plan_host["kv_indptr"],
                         static_kv_last_page_len=plan_host["kv_last_page_len"], causal_only=True)
+            if launch is not None and full:
+                wrapper = self.get_flashinfer_graph_wrapper(1, width, causal_only=True)
+                launch.plan = (pages, tuple(seq.block_table[:pages]), wrapper)
             replay_started = time.perf_counter()
             timing = getattr(self, '_anatomy_lite', None)
             if timing is not None:
@@ -1337,10 +1346,14 @@ class Verifier(VerifierBase):
             timing.verify_accept_end()
         accepted = perf_counter()
         count, recovery = counts[0], recoveries[0]
-        suffix_len = count + 1
-        if has_state(self.target_model_runner):
-            self.target_model_runner.commit_state(suffix_len)
         outcome_fused = getattr(self, "_jetspec_verify_outcome_fused", False)
+        stateful = has_state(self.target_model_runner)
+        lean_round = getattr(getattr(self.target_model_runner, '_launch_ahead', None), 'round_lean', False)
+        needs_suffix_len = not (lean_round and outcome_fused) or stateful or getattr(
+            self, '_jetspec_verify_outcome_fused_check', False)
+        suffix_len = count + 1 if needs_suffix_len else None
+        if stateful:
+            self.target_model_runner.commit_state(suffix_len)
         verify_cut_glue8b = getattr(self, "_verify_cut_glue8b", False)
         if outcome_fused:
             if blockhead or self.device.type != "cuda" or not self._jetspec_verify_device:
@@ -1503,7 +1516,14 @@ class Verifier(VerifierBase):
                 capacity=self.target_model_runner.config.max_model_len + self.lookahead + 1)
         presync_pack = getattr(self, "_jetspec_presync_pack_hook", None)
         if presync_pack is not None:
+            timing = getattr(self.target_model_runner, '_anatomy_lite', None)
+            pack_started = time.monotonic_ns() if timing is not None else None
             presync_pack(seq)
+            if timing is not None:
+                timing.observe('outcome_stage_ns', time.monotonic_ns() - pack_started)
+        launch_ahead = getattr(self, '_jetspec_launch_ahead_hook', None)
+        if launch_ahead is not None:
+            launch_ahead(seq, width, outcome)
         if outcome.is_cuda:
             mirror_event.synchronize()
         if fused_check:

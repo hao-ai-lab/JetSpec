@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from jetspec.engines.jetspec_plus_plus.runtime.kernel_profiles import kernel_enabled, kernel_value
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 import json
 import os
@@ -16,8 +16,12 @@ import re
 import time
 
 import torch
+from jetspec.engines.jetspec_plus_plus.draft.config import setting, required_setting, as_run_config
 from jetspec.engines.jetspec_plus_plus.draft.method.schedule import Schedule, schedule_segments, CHAIN_SEGMENTS
+from jetspec.engines.jetspec_plus_plus.runtime.engine import current_engine
 from jetspec.engines.jetspec_plus_plus.runtime.env import context_append_enabled
+from jetspec.engines.jetspec_plus_plus.runtime.round_timing import enabled as anatomy_enabled
+from jetspec.engines.jetspec_plus_plus.runtime.read_log import write_log_line
 
 from jetspec.engines.jetspec_plus_plus.wire.contract import ChainKey
 from jetspec.engines.jetspec_plus_plus.wire.contract import Offset
@@ -139,6 +143,71 @@ class _Entry:
     graphs: dict
 
 
+class ChainSegmentEvents:
+    """Queue sampled timings and recycle dedicated events at request boundaries."""
+
+    def __init__(self, every):
+        self.every = every
+        self.pending = deque()
+        self.available = []
+
+    def take_pairs(self, count, factory):
+        return [self.available.pop() if self.available else (factory(), factory())
+                for _ in range(count)]
+
+    def read_ready(self):
+        rows = []
+        while self.pending:
+            identity, events, recycle = self.pending[0]
+            end = events[-1][2]
+            if not end.query():
+                break
+            segments = {name: start.elapsed_time(stop) for name, start, stop in events
+                        if name in ('A', 'A_inc', 'B1r')}
+            # Measure from the first replay to P, including gaps on the draft stream.
+            rows.append((*identity, events[0][1].elapsed_time(end),
+                         segments.get('A', segments.get('A_inc')), segments.get('B1r')))
+            self.pending.popleft()
+            if recycle:
+                self.available.extend((start, stop) for _, start, stop in events)
+        return rows
+
+
+class WaitEventRing:
+    """draft_trim_host: give each hit route's segment events back three plans later.
+
+    ``prepare_wait`` runs between the P publish and the next inbox poll, and built
+    two fresh events per segment for each candidate route every round. A plan's
+    events are read once, in that round's ``complete``, which runs before the next
+    round's P. A route takes one plan per round, so its slot comes back three
+    rounds after that read. A sampled round keeps its events until the request
+    end, so ``retire`` gives its slot fresh events.
+    """
+
+    DEPTH = 3
+
+    def __init__(self):
+        self._routes = {}
+
+    def take(self, route, count, factory):
+        ring = self._routes.get(route)
+        if ring is None:
+            ring = self._routes[route] = [0, [None] * self.DEPTH]
+        index = ring[0]
+        ring[0] = (index + 1) % self.DEPTH
+        events = ring[1][index]
+        if events is None or len(events) != count:
+            events = ring[1][index] = [(factory(), factory()) for _ in range(count)]
+        return events
+
+    def retire(self, events):
+        for _, slots in self._routes.values():
+            for index, held in enumerate(slots):
+                if held is events:
+                    slots[index] = None
+                    return
+
+
 class ChainGraph:
     """Capture on first key sight, outside timing; replay only the chosen passes."""
 
@@ -158,6 +227,19 @@ class ChainGraph:
         self.ctx_kv_tolerated = 0
         self.capture = capture or self._cuda_capture
         self.event_factory = event_factory or (lambda: torch.cuda.Event(enable_timing=True))
+        every = int(setting(self.run_config, 'engine.engine_settings.chain_segment_events', '0'))
+        self.segment_events = ChainSegmentEvents(every) if every else None
+        self.wait_events = (WaitEventRing() if setting(
+            self.run_config, 'engine.engine_settings.draft_trim_host', '0') == '1' else None)
+        # draft_trim_host: per-route plan names and the span switch, read once per graph.
+        self._wait_routes = {}
+        self._wait_checked = set()
+        self._span_wanted = None
+        self._host_fast = setting(self.run_config, 'engine.engine_settings.draft_host_fast', '0') == '1'
+        self._fuse_hostpath = setting(self.run_config, 'engine.engine_settings.draft_fuse_hostpath', '0') == '1'
+        self._noev_default = setting(self.run_config, 'engine.engine_settings.draft_fuse_noev', '0') == '1'
+        self._freeze_events = [None, None]
+        self._freeze_event_idx = 0
         self.shadow_build = shadow_build
         self.shadow_state = shadow_state
         self.capture_names = tuple(capture_names)
@@ -183,6 +265,11 @@ class ChainGraph:
         self.fallback_counts = {"capacity": 0}
         self.round_syncs = 0
         self._prewarmed = False
+        self.before_candidate_enqueue = None
+        self.after_redraft_enqueue = None
+        self.after_candidate_enqueue = None
+        # draft_prelaunch_device: the device outcome select (draft/prelaunch_device.py), set by rank.py.
+        self.prelaunch = None
 
     @staticmethod
     def _cuda_capture(body):
@@ -458,6 +545,8 @@ class ChainGraph:
         if set(bodies) != set(names):
             raise ValueError(f"chain bodies must be {names}")
         bodies = self._wrap_intake(buffers, bodies, max_length=key.L_bucket, run_config=run_config)
+        if self.prelaunch is not None:
+            bodies = self.prelaunch.install(buffers, bodies)
         if redraft and setting(run_config, 'engine.engine_settings.draft_fuse_miss', '0') == '2':
             # This graph has its own pool, like every other segment. Keep A0
             # available for diagnostics, but replay its intake inside A1_miss.
@@ -477,9 +566,9 @@ class ChainGraph:
             graphs[name] = (self._segment_pool_capture(name, bodies[name])
                             if self._shared_segment_pools() else self.capture(bodies[name]))
             if setting(run_config, 'engine.engine_settings.chain_capture_stamps', "0") == "1":
-                print("CHAIN_CAPTURE_WALL " + json.dumps(dict(
+                write_log_line("CHAIN_CAPTURE_WALL " + json.dumps(dict(
                     key=str(key), segment=name,
-                    seconds=round(time.perf_counter() - started, 6))), flush=True)
+                    seconds=round(time.perf_counter() - started, 6))))
         if "c1_state" in buffers:
             # A1 captures pointers produced by A0's private pool. Keep that
             # capture's tensors alive even when the T0 eager shadow replaces
@@ -512,62 +601,139 @@ class ChainGraph:
         names = (("A_inc" if ctx_append else "A",))
         return names + schedule_segments(schedule)[1:] + tail_segments(refresh, run_config=run_config) + ("P",)
 
+    def prepare_wait(self, key, *, J_round, refresh, ctx_append=False, run_config=None):
+        """Bind a captured hit route and allocate its events before waiting."""
+        from jetspec.engines.jetspec_plus_plus.draft.config import setting
+        run_config = self.run_config if run_config is None else run_config
+        if self.wait_events is not None and run_config is self.run_config:
+            return self._prepare_wait_trimmed(key, J_round, refresh, ctx_append)
+        if setting(run_config, 'engine.engine_settings.draft_fuse_noev', '0') == '1':
+            return None  # The normal path validates the no-event diagnostic.
+        entry = self.prepare(key, run_config=run_config)
+        names = self.chosen(J_round, refresh, ctx_append=ctx_append, run_config=run_config)
+        missing = set(names) - set(entry.graphs)
+        if missing:
+            raise RuntimeError(f"chain key {key} lacks captured segments {sorted(missing)}")
+        launch = next(name for name in ("A1_inc", "A1", "A_inc", "A") if name in names)
+        if not entry.buffers["rp"].is_cuda:
+            events = ()
+        elif self.wait_events is not None:
+            events = self.wait_events.take((key, names), len(names), self.event_factory)
+        else:
+            events = [(self.event_factory(), self.event_factory()) for _ in names]
+        return entry, names, launch, events
+
+    def _prepare_wait_trimmed(self, key, J_round, refresh, ctx_append):
+        """prepare_wait with the route's names, launch and segment check read once."""
+        from jetspec.engines.jetspec_plus_plus.draft.config import setting
+        route = (J_round, refresh, ctx_append)
+        plan = self._wait_routes.get(route)
+        if plan is None:
+            if setting(self.run_config, 'engine.engine_settings.draft_fuse_noev', '0') == '1':
+                plan = False
+            else:
+                names = self.chosen(J_round, refresh, ctx_append=ctx_append, run_config=self.run_config)
+                plan = names, next(name for name in ("A1_inc", "A1", "A_inc", "A") if name in names)
+            self._wait_routes[route] = plan
+        if plan is False:
+            return None  # The normal path validates the no-event diagnostic.
+        names, launch = plan
+        entry = self.prepare(key, run_config=self.run_config)
+        if (key, names) not in self._wait_checked:
+            missing = set(names) - set(entry.graphs)
+            if missing:
+                raise RuntimeError(f"chain key {key} lacks captured segments {sorted(missing)}")
+            if self._prewarmed:
+                self._wait_checked.add((key, names))
+        events = (self.wait_events.take((key, names), len(names), self.event_factory)
+                  if entry.buffers["rp"].is_cuda else ())
+        return entry, names, launch, events
+
+    def launch_prepared_first(self, prepared, *, on_first_launch=None, noev=None):
+        """Launch segment 0 of a prepared hit route before remaining host setup."""
+        entry, names, launch_name, prepared_events = prepared
+        if noev is None:
+            noev = self._noev_default
+        cuda = entry.buffers["rp"].device.type == "cuda"
+        timed = cuda and not noev
+        if timed:
+            start, end = prepared_events[0]
+            start.record()
+        if names[0] == launch_name and on_first_launch is not None:
+            on_first_launch()
+        entry.graphs[names[0]]()
+        if timed:
+            end.record()
+            return (names[0], start, end)
+        return True
+
     def run(self, key: ChainKey, *, J_round: int, refresh: bool,
             on_replay=None, on_first_launch=None,
             before_a1=None, pre_a0_event=None, miss=False, after_redraft=None,
-            ctx_append=False, run_config=None) -> dict:
+            ctx_append=False, run_config=None, on_publish=None, on_keys=None,
+            before_publish=None, after_enqueue=None, defer_finish=False, prepared=None,
+            after_redraft_launch=None, segment_sample=None, first_launched=None):
+        if defer_finish and (self.check or self.ctx_kv_check):
+            raise ValueError('deferred chain completion requires graph and context-KV checks off')
         # prepare is deliberately outside the timed region, including its warm-up.
-        from jetspec.engines.jetspec_plus_plus.runtime.round_timing import enabled as anatomy_enabled
-        from jetspec.engines.jetspec_plus_plus.runtime.kernel_profiles import kernel_value
-        run_config = run_config if run_config is not None else getattr(self, 'run_config', None)
-        from jetspec.engines.jetspec_plus_plus.draft.config import setting, required_setting, as_run_config
-        if self._hostpath_setting is not None:
-            setting = self._hostpath_setting
-        fuse_hostpath = setting(run_config, 'engine.engine_settings.draft_fuse_hostpath', '0') == '1'
-        noev = setting(run_config, 'engine.engine_settings.draft_fuse_noev', '0') == '1'
+        if run_config is None or run_config is self.run_config:
+            run_config = self.run_config
+            host_fast = self._host_fast
+            fuse_hostpath = self._fuse_hostpath
+            noev = self._noev_default
+        else:
+            host_fast = False
+            setting_fn = self._hostpath_setting or setting
+            fuse_hostpath = setting_fn(run_config, 'engine.engine_settings.draft_fuse_hostpath', '0') == '1'
+            noev = setting_fn(run_config, 'engine.engine_settings.draft_fuse_noev', '0') == '1'
         if noev:
-            from jetspec.engines.jetspec_plus_plus.runtime.engine import current_engine
             engine = current_engine()
             checked = getattr(self, '_noev_checked', (None, None))
             if (run_config is not self.run_config
                     or checked[0] is not run_config or checked[1] is not engine):
                 # Both records are immutable; validate once per installed route.
-                fixed_prepost = (setting(run_config, 'method.method_settings.chain_fixed_config')
-                                 and setting(run_config, 'engine.engine_settings.chain_prepost', '0') == '1')
+                setting_fn = self._hostpath_setting or setting
+                fixed_prepost = (setting_fn(run_config, 'method.method_settings.chain_fixed_config')
+                                 and setting_fn(run_config, 'engine.engine_settings.chain_prepost', '0') == '1')
                 if ((engine.deadline
-                        or setting(run_config, 'engine.engine_settings.draft_deadline', '0') == '1')
+                        or setting_fn(run_config, 'engine.engine_settings.draft_deadline', '0') == '1')
                         and not fixed_prepost):
                     raise ValueError('draft_fuse_noev=1 requires draft_deadline=0 or '
                                      'a fixed chain schedule with chain_prepost=1: '
                                      'the served clock learns segment times to choose J/refresh')
-                timing = setting(run_config, 'engine.engine_settings.chain_tail_trace', '0') == '1'
-                if anatomy_enabled(run_config) or timing:
+                timing = setting_fn(run_config, 'engine.engine_settings.chain_tail_trace', '0') == '1'
+                if anatomy_enabled(run_config, engine=engine) or timing:
                     raise ValueError('draft_fuse_noev=1 requires anatomy_lite and chain_tail_trace '
                                      'off; they consume segment timings')
                 self._noev_checked = run_config, engine
             self.last_ms.clear()
             self.last_span_ms.clear()
             self.last_a0_to_a1_gap_ms.clear()
-        entry = self.prepare(key, run_config=run_config)
-        if miss and after_redraft is None:
-            raise ValueError("J0-only redraft requires a second publisher")
-        # The same-round row stays J0-only. The following hypothesis set uses
-        # the fixed cell's refresh (and swap), just as a normal hit round does.
-        miss_mode = (setting(run_config, 'engine.engine_settings.draft_fuse_miss', '0')
-                     if miss else '0')
-        route = (J_round, refresh, ctx_append, miss, miss_mode)
-        reuse_names = fuse_hostpath and run_config is self.run_config
-        names = self._hostpath_names.get(route) if reuse_names else None
-        if names is None:
-            names = ((("A1_miss", "A1_hyp") if miss_mode == '2' else ("A0", "A1_miss", "A1_hyp"))
-                     + schedule_segments(Schedule(J_round, int(refresh)))[1:]
-                     + tail_segments(refresh, run_config=run_config) + ("P",)
-                     if miss else self.chosen(J_round, refresh, ctx_append=ctx_append, run_config=run_config))
-            if reuse_names:
-                self._hostpath_names[route] = names
-        missing = set(names) - set(entry.graphs)
-        if missing:
-            raise RuntimeError(f"chain key {key} lacks captured segments {sorted(missing)}")
+        if prepared is not None:
+            entry, names, launch_name, prepared_events = prepared
+            miss_mode = '0'
+        else:
+            entry = self.prepare(key, run_config=run_config)
+            prepared_events = ()
+            if miss and after_redraft is None:
+                raise ValueError("J0-only redraft requires a second publisher")
+            # The same-round row stays J0-only. The following hypothesis set uses
+            # the fixed cell's refresh (and swap), just as a normal hit round does.
+            miss_mode = (setting(run_config, 'engine.engine_settings.draft_fuse_miss', '0')
+                         if miss else '0')
+            route = (J_round, refresh, ctx_append, miss, miss_mode)
+            reuse_names = fuse_hostpath and run_config is self.run_config
+            names = self._hostpath_names.get(route) if reuse_names else None
+            if names is None:
+                names = ((("A1_miss", "A1_hyp") if miss_mode == '2' else ("A0", "A1_miss", "A1_hyp"))
+                         + schedule_segments(Schedule(J_round, int(refresh)))[1:]
+                         + tail_segments(refresh, run_config=run_config) + ("P",)
+                         if miss else self.chosen(J_round, refresh, ctx_append=ctx_append, run_config=run_config))
+                if reuse_names:
+                    self._hostpath_names[route] = names
+            missing = set(names) - set(entry.graphs)
+            if missing:
+                raise RuntimeError(f"chain key {key} lacks captured segments {sorted(missing)}")
         self.last_segments = names
         shadow_buffers = shadow_bodies = shadow_expected = None
         if self.check:
@@ -607,29 +773,52 @@ class ChainGraph:
                                      lambda intake=shadow_bodies['A0'], first=shadow_bodies['A1_miss']:
                                      (intake(), first())}
         cuda = entry.buffers["rp"].device.type == "cuda"
+        sample = cuda and segment_sample is not None
+        timed = cuda and (not noev or sample)
+        if sample and noev:
+            prepared_events = self.segment_events.take_pairs(len(names), self.event_factory)
         events = []
-        launch_name = ("A1_miss" if miss else
-                       "A1_inc" if "A1_inc" in names else
-                       "A1" if "A1" in names else
-                       "A_inc" if "A_inc" in names else "A")
+        if prepared is None:
+            launch_name = ("A1_miss" if miss else
+                           "A1_inc" if "A1_inc" in names else
+                           "A1" if "A1" in names else
+                           "A_inc" if "A_inc" in names else "A")
         overlap_miss = miss and not self.check and miss_mode in ('1', '2')
         redraft_end = None
-        for name in names:
-            if cuda and not noev:
-                start, end = self.event_factory(), self.event_factory()
+        reserve_candidate = self.before_candidate_enqueue
+        for index, name in enumerate(names):
+            if index == 0 and first_launched is not None:
+                if timed:
+                    events.append(first_launched)
+                if name in ("A", "A_inc") and on_keys is not None:
+                    on_keys()
+                continue
+            if name == "P" and before_publish is not None:
+                before_publish()
+            if reserve_candidate is not None and name in ("A1_miss", "P"):
+                reserve_candidate()
+            if timed:
+                start, end = (prepared_events[index] if prepared_events else
+                              (self.event_factory(), self.event_factory()))
                 start.record()
             if name == launch_name and on_first_launch is not None:
                 on_first_launch()
             entry.graphs[name]()
-            if cuda and not noev:
+            if timed:
                 end.record()
                 events.append((name, start, end))
             elif cuda and name in ('P', 'A1_miss'):
                 # Only these host-visible copies need a fence. No timestamps.
                 end = torch.cuda.Event(enable_timing=False)
                 end.record()
+            if name in ("A", "A_inc") and on_keys is not None:
+                on_keys()
             if name == "A1_miss":
                 redraft_end = end if cuda else None
+                if self.after_redraft_enqueue is not None:
+                    self.after_redraft_enqueue(entry.buffers)
+                if after_redraft_launch is not None:
+                    after_redraft_launch()
                 if overlap_miss:
                     # The following graph consumes only device state. Enqueue it
                     # before waiting for the immutable redraft home copy, so it
@@ -646,98 +835,146 @@ class ChainGraph:
                     if redraft_error:
                         raise RuntimeError("chain miss redraft failed before delivery")
                 after_redraft(entry.buffers, entry.buffers["packet"])
+        if self.after_candidate_enqueue is not None:
+            # P is last. Resolve the ID after any same-round redraft reached the store.
+            self.after_candidate_enqueue(entry.buffers)
+        if after_enqueue is not None:
+            after_enqueue()
+        freeze_end = None
+        if cuda and defer_finish:
+            if host_fast:
+                idx = self._freeze_event_idx
+                self._freeze_event_idx = idx ^ 1
+                freeze_end = self._freeze_events[idx]
+                if freeze_end is None:
+                    freeze_end = self._freeze_events[idx] = torch.cuda.Event(enable_timing=False)
+                freeze_end.record()
+            else:
+                # Include the copies of data that the next round can overwrite.
+                end = self.event_factory()
+                end.record()
         if on_replay is not None and not self.check:
             # Enqueued replays run while the host pre-stages the next round.
             on_replay()
         if self.check and shadow_bodies is not None:
             for name in names:
                 shadow_bodies[name]()
-        if cuda:
-            # The publish event is the only round synchronization.
-            end.synchronize()
-            self.round_syncs += 1
-        if cuda and not noev:
-            self.last_ms[key] = {name: start.elapsed_time(end) for name, start, end in events}
-            if (setting(run_config, 'engine.engine_settings.chain_tail_trace', "0") == "1"
-                    or anatomy_enabled(run_config)):
-                # First segment start to publish end, launch gaps included.
-                self.last_span_ms[key] = events[0][1].elapsed_time(events[-1][2])
-            if names[:2] in (("A0", "A1"), ("A0", "A1_miss")):
-                self.last_a0_to_a1_gap_ms[key] = events[0][2].elapsed_time(events[1][1])
-        host_error = (int(entry.buffers['err_host'][0])
-                      if fuse_hostpath and 'err_host' in entry.buffers else None)
-        if "err_host" in entry.buffers and (host_error if fuse_hostpath else int(entry.buffers["err_host"][0])) & CHAIN_ERR_PACKET:
-            raise ChainPublishedError("chain outcome packet CMD/ROUND mismatch")
-        if "err_host" in entry.buffers and (host_error if fuse_hostpath else int(entry.buffers["err_host"][0])) & CHAIN_ERR_CONTROL:
-            raise ChainDriftError("chain ATTN3 host control round/L differs from device packet")
-        if "err_host" in entry.buffers and (host_error if fuse_hostpath else int(entry.buffers["err_host"][0])) & CHAIN_ERR_AFTER_MISS:
-            raise ChainDriftError("chain host AFTER_MISS differs from device lookup")
-        if "err_host" in entry.buffers and (host_error if fuse_hostpath else int(entry.buffers["err_host"][0])) & CHAIN_ERR_PENDING:
-            raise ChainDriftError("chain pending row anchor differs from committed correction")
-        if self.ctx_kv_check:
-            report = entry.buffers["bucket"].head.check_chain_context_kv(
-                incremental=ctx_append)
-            self.ctx_kv_checked += 1
-            exact = all(layer["exact"] for layer in report)
-            accepted = all(layer["accepted"] for layer in report)
-            if not exact:
-                self.ctx_kv_tolerated += 1
-            print("CTX_KV_APPEND_CHECK " + json.dumps(dict(
-                round=self.ctx_kv_checked, key=str(key), exact=exact,
-                accepted=accepted, tolerance="2x measured full-M/dirty-M noise max abs; row L2 relative <= 1e-2",
-                recompute_exact=all(layer["recompute_exact"] for layer in report),
-                unchanged_exact=all(layer["unchanged_exact"] for layer in report),
-                selection_exact=all(layer["selection_exact"] for layer in report),
-                noise_max_abs=[layer["noise_max_abs"] for layer in report],
-                noise_p99_abs=[layer["noise_p99_abs"] for layer in report],
-                noise_max_ulp=[layer["noise_max_ulp"] for layer in report],
-                noise_p99_ulp=[layer["noise_p99_ulp"] for layer in report],
-                within_floor=all(layer["within_floor"] for layer in report),
-                relative_count=[layer["relative_count"] for layer in report],
-                max_relative=[layer["max_relative"] for layer in report],
-                offending_count=[layer["offending_count"] for layer in report],
-                offending_row=[layer["offending_row"] for layer in report],
-                write_path="append" if ctx_append else "full",
-                max_abs=[layer["max_abs"] for layer in report],
-                max_row=[layer["max_row"] for layer in report],
-                max_ulp=[layer["max_ulp"] for layer in report],
-                ulp_row=[layer["ulp_row"] for layer in report],
-                ulp_values=[layer["ulp_values"] for layer in report])), flush=True)
-            if not accepted:
-                raise ChainDriftError("JETSPEC_CTX_KV_APPEND_CHECK cache exceeds measured noise floor")
-        if self.check:
-            reference = (shadow_expected if shadow_expected is not None else shadow_buffers)
-            for name in OUTPUTS + ("wire_rows", "wire_keys", "wire_p_top1",
-                                   "redraft_wire"):
-                if name not in entry.buffers or name not in reference:
-                    continue
-                if not torch.equal(entry.buffers[name], reference[name]):
+        publish_joined = False
+
+        def publish_first():
+            nonlocal publish_joined
+            if publish_joined:
+                return
+            if cuda:
+                # The publish event is the only round synchronization.
+                end.synchronize()
+                self.round_syncs += 1
+            if (on_publish is not None and not self.check and not self.ctx_kv_check
+                    and not ("err_host" in entry.buffers and int(entry.buffers["err_host"][0]))):
+                on_publish()
+            publish_joined = True
+
+        def complete():
+            publish_first()
+            if cuda and freeze_end is not None:
+                freeze_end.synchronize()
+            if cuda and not noev:
+                self.last_ms[key] = {name: start.elapsed_time(end) for name, start, end in events}
+                span = self._span_wanted if run_config is self.run_config else None
+                if span is None:
+                    span = (setting(run_config, 'engine.engine_settings.chain_tail_trace', "0") == "1"
+                            or anatomy_enabled(run_config))
+                    if self.wait_events is not None and run_config is self.run_config:
+                        self._span_wanted = span
+                if span:
+                    # First segment start to publish end, launch gaps included.
+                    self.last_span_ms[key] = events[0][1].elapsed_time(events[-1][2])
+                if names[:2] in (("A0", "A1"), ("A0", "A1_miss")):
+                    self.last_a0_to_a1_gap_ms[key] = events[0][2].elapsed_time(events[1][1])
+            host_error = (int(entry.buffers['err_host'][0])
+                          if fuse_hostpath and 'err_host' in entry.buffers else None)
+            if "err_host" in entry.buffers and (host_error if fuse_hostpath else int(entry.buffers["err_host"][0])) & CHAIN_ERR_PACKET:
+                raise ChainPublishedError("chain outcome packet CMD/ROUND mismatch")
+            if "err_host" in entry.buffers and (host_error if fuse_hostpath else int(entry.buffers["err_host"][0])) & CHAIN_ERR_CONTROL:
+                raise ChainDriftError("chain ATTN3 host control round/L differs from device packet")
+            if "err_host" in entry.buffers and (host_error if fuse_hostpath else int(entry.buffers["err_host"][0])) & CHAIN_ERR_AFTER_MISS:
+                raise ChainDriftError("chain host AFTER_MISS differs from device lookup")
+            if "err_host" in entry.buffers and (host_error if fuse_hostpath else int(entry.buffers["err_host"][0])) & CHAIN_ERR_PENDING:
+                raise ChainDriftError("chain pending row anchor differs from committed correction")
+            if self.ctx_kv_check:
+                report = entry.buffers["bucket"].head.check_chain_context_kv(
+                    incremental=ctx_append)
+                self.ctx_kv_checked += 1
+                exact = all(layer["exact"] for layer in report)
+                accepted = all(layer["accepted"] for layer in report)
+                if not exact:
+                    self.ctx_kv_tolerated += 1
+                write_log_line("CTX_KV_APPEND_CHECK " + json.dumps(dict(
+                    round=self.ctx_kv_checked, key=str(key), exact=exact,
+                    accepted=accepted, tolerance="2x measured full-M/dirty-M noise max abs; row L2 relative <= 1e-2",
+                    recompute_exact=all(layer["recompute_exact"] for layer in report),
+                    unchanged_exact=all(layer["unchanged_exact"] for layer in report),
+                    selection_exact=all(layer["selection_exact"] for layer in report),
+                    noise_max_abs=[layer["noise_max_abs"] for layer in report],
+                    noise_p99_abs=[layer["noise_p99_abs"] for layer in report],
+                    noise_max_ulp=[layer["noise_max_ulp"] for layer in report],
+                    noise_p99_ulp=[layer["noise_p99_ulp"] for layer in report],
+                    within_floor=all(layer["within_floor"] for layer in report),
+                    relative_count=[layer["relative_count"] for layer in report],
+                    max_relative=[layer["max_relative"] for layer in report],
+                    offending_count=[layer["offending_count"] for layer in report],
+                    offending_row=[layer["offending_row"] for layer in report],
+                    write_path="append" if ctx_append else "full",
+                    max_abs=[layer["max_abs"] for layer in report],
+                    max_row=[layer["max_row"] for layer in report],
+                    max_ulp=[layer["max_ulp"] for layer in report],
+                    ulp_row=[layer["ulp_row"] for layer in report],
+                    ulp_values=[layer["ulp_values"] for layer in report])))
+                if not accepted:
+                    raise ChainDriftError("JETSPEC_CTX_KV_APPEND_CHECK cache exceeds measured noise floor")
+            if self.check:
+                reference = (shadow_expected if shadow_expected is not None else shadow_buffers)
+                for name in OUTPUTS + ("wire_rows", "wire_keys", "wire_p_top1",
+                                       "redraft_wire"):
+                    if name not in entry.buffers or name not in reference:
+                        continue
+                    if not torch.equal(entry.buffers[name], reference[name]):
+                        entry.buffers["err"].bitwise_or_(CHAIN_ERR_DRIFT)
+                        raise ChainDriftError(f"JETSPEC_CHAIN_GRAPH_CHECK mismatch: {name}")
+                expected_ids = (reference.get("committed_ids") if shadow_expected is not None
+                                else (reference["tokens"].committed_ids
+                                      if "tokens" in reference else None))
+                if expected_ids is not None and not torch.equal(
+                        entry.buffers["tokens"].committed_ids, expected_ids):
                     entry.buffers["err"].bitwise_or_(CHAIN_ERR_DRIFT)
-                    raise ChainDriftError(f"JETSPEC_CHAIN_GRAPH_CHECK mismatch: {name}")
-            expected_ids = (reference.get("committed_ids") if shadow_expected is not None
-                            else (reference["tokens"].committed_ids
-                                  if "tokens" in reference else None))
-            if expected_ids is not None and not torch.equal(
-                    entry.buffers["tokens"].committed_ids, expected_ids):
-                entry.buffers["err"].bitwise_or_(CHAIN_ERR_DRIFT)
-                raise ChainDriftError("JETSPEC_CHAIN_GRAPH_CHECK mismatch: committed_ids")
-        if "err_host" in entry.buffers:
-            error = host_error if fuse_hostpath else int(entry.buffers["err_host"][0])
-            if error & CHAIN_ERR_CAPACITY:
-                self.fallback_counts["capacity"] += 1
-                raise ChainCapacityFallback("chain L exceeded captured prefix capacity")
-            if error & CHAIN_ERR_DRIFT:
-                raise ChainDriftError("chain committed-token hash16 mismatch after publish")
-            if error & CHAIN_ERR_ROW_MISSING:
-                raise ChainPublishedError("chain outcome did not match a published row")
-            if error:
-                raise ChainPublishedError(f"chain device error after publish: {error}")
-        if on_replay is not None and self.check:
-            # Check mode reads graph outputs on the host. A preposted NCCL
-            # receive can block those reads behind the next outcome packet.
-            on_replay()
-        label = f"J{J_round}-R{int(refresh)}"
-        self.mix[label] = self.mix.get(label, 0) + 1
-        cap_label = f"r{key.R}"
-        self.cap_mix[cap_label] = self.cap_mix.get(cap_label, 0) + 1
-        return entry.buffers
+                    raise ChainDriftError("JETSPEC_CHAIN_GRAPH_CHECK mismatch: committed_ids")
+            if "err_host" in entry.buffers:
+                error = host_error if fuse_hostpath else int(entry.buffers["err_host"][0])
+                if error & CHAIN_ERR_CAPACITY:
+                    self.fallback_counts["capacity"] += 1
+                    raise ChainCapacityFallback("chain L exceeded captured prefix capacity")
+                if error & CHAIN_ERR_DRIFT:
+                    raise ChainDriftError("chain committed-token hash16 mismatch after publish")
+                if error & CHAIN_ERR_ROW_MISSING:
+                    raise ChainPublishedError("chain outcome did not match a published row")
+                if error:
+                    raise ChainPublishedError(f"chain device error after publish: {error}")
+            if on_replay is not None and self.check:
+                # Check mode reads graph outputs on the host. A preposted NCCL
+                # receive can block those reads behind the next outcome packet.
+                on_replay()
+            label = f"J{J_round}-R{int(refresh)}"
+            self.mix[label] = self.mix.get(label, 0) + 1
+            cap_label = f"r{key.R}"
+            self.cap_mix[cap_label] = self.cap_mix.get(cap_label, 0) + 1
+            if sample:
+                self.segment_events.pending.append((segment_sample, events, noev))
+                if self.wait_events is not None and prepared_events and not noev:
+                    self.wait_events.retire(prepared_events)
+            return entry.buffers
+
+        if defer_finish:
+            complete.publish_first = publish_first
+            complete.fence_event = end if cuda else None
+            return complete
+        return complete()

@@ -14,9 +14,14 @@ _SCHEMAS = dict(zip(CATEGORIES, (METHOD_SCHEMA, MODEL_SCHEMA, ENGINE_SCHEMA,
                                 HARDWARE_SCHEMA, BENCHMARK_SCHEMA)))
 # Omitted opt-ins are off in both old and new launch overlays.
 _OPTIONAL_OVERLAY_FIELDS = {
+    'engine.engine_settings.chain_segment_events',
+    'engine.engine_settings.draft_host_fast',
+    'engine.engine_settings.draft_mlp_tail',
     'engine.engine_settings.verify_w1_trtllm_decode',
     'engine.engine_settings.target_w1_gemv',
     'engine.engine_settings.target_w1_pdl',
+    'engine.engine_settings.draft_select_bound_b1r_only',
+    'engine.engine_settings.pair_refresh_while_waiting',
 }
 # Compatibility fill-only bindings for callers of from_config(launch_environment=...).
 # Live children use the complete launch_overlay, whose values take launcher precedence.

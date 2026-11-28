@@ -142,6 +142,7 @@ def layers(model, state, *, length, true_taps, tail, tail_counts, block, slot_co
     from jetspec.engines.jetspec_plus_plus.models.decoder_head import decoder_lean_project
     from jetspec.engines.jetspec_plus_plus.models.decoder_head import decoder_lean_finish
     from jetspec.engines.jetspec_plus_plus.models.decoder_head import fused_kernels
+    from jetspec.engines.jetspec_plus_plus.kernels import trim_jpass
     hidden, rope = prelude(state, length, true_taps, tail, tail_counts, block, slot_counts)
     current, pending = hidden, None
     fused = fused_kernels() if hidden.is_cuda else None
@@ -163,11 +164,17 @@ def layers(model, state, *, length, true_taps, tail, tail_counts, block, slot_co
             else:
                 current = current[:, start:]
         if hidden.is_cuda:
-            pending = decoder_lean_finish(layer, fused, residual, attended)
+            # draft_trim_jpass: the MLP block applies the norm after it (the next input norm, then the final norm)
+            following = None
+            if trim_jpass.enabled():
+                following = (model.layers[index + 1].input_layernorm if index + 1 < len(model.layers)
+                             else model.norm)
+            pending = decoder_lean_finish(layer, fused, residual, attended, following=following,
+                                          site='refresh_read')
         else:
             current = decoder_window_finish(layer, current, attended)
     if hidden.is_cuda:
-        decoded, _ = fused.fast_add_rms_norm(*pending, model.norm.weight, model.norm.variance_epsilon)
+        decoded, _ = trim_jpass.take(pending, model.norm, fused)
     else:
         decoded = model.norm(current)
     return hidden, decoded

@@ -104,6 +104,14 @@ class ProjectionPrecision:
         return x, weight
 
     def linear(self, x, weight, bias, *, implementation=None):
+        # A caller's implementation= (refresh_gemm_tune's RefreshGemm, the adapter's AdapterGemm) and fake_quant
+        # outrank the slab plan: the slab route serves only a plain BF16 projection.
+        if (self.weight_format.mode == 'bf16' and implementation is None and not self.fake_quant
+                and hasattr(weight, '_draft_slab_plans')):
+            from jetspec.engines.jetspec_plus_plus.draft.smallm_slab import project
+            result = project(x, weight, bias)
+            if result is not None:
+                return result
         reduced = getattr(weight, '_draft_vocab', None)
         if reduced is not None:
             from jetspec.engines.jetspec_plus_plus.models.draft_vocab import expand_logits
@@ -463,6 +471,11 @@ def _w4a8_bmm(x, weight, *, draft=False):
 def packed_draft_linear(x, weight, bias=None, *, role='draft'):
     """``F.linear`` on a packed draft-lane weight; the W4A8 kernel serves it under mxfp4_w4a8."""
     from jetspec.engines.jetspec_plus_plus.runtime.engine import current_engine
+    if role == 'draft' and hasattr(weight, '_draft_slab_plans') and current_engine().precision_draft == 'bf16':
+        from jetspec.engines.jetspec_plus_plus.draft.smallm_slab import project
+        result = project(x, weight, bias)
+        if result is not None:
+            return result
     if getattr(current_engine(), 'precision_' + role) == 'mxfp4_w4a8':
         output = w4a8_draft_linear(x, weight, bias, draft=role == 'draft')
         if output is not None:

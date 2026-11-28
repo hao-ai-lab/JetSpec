@@ -24,8 +24,11 @@ def main(path):
             {'schema': runner.HOST_VALUES_SCHEMA, 'environment': {}, 'artifacts': {}})
     profile = plan.get('hardware_profile')
     recipe_arch = args.resolved_recipe['cuda_arch']
-    if profile is not None and host.get('cuda_arch') not in (None, recipe_arch):
-        raise ValueError(f"hardware profile {profile!r} selects CUDA architecture {recipe_arch!r}, "
+    arch_bound = profile is not None or (plan['model'] == '8b'
+                                         and 'SSD_CUDA_ARCH' in args.resolved_recipe['environment'])
+    if arch_bound and host.get('cuda_arch') not in (None, recipe_arch):
+        selection = f"hardware profile {profile!r}" if profile is not None else 'saved plan'
+        raise ValueError(f"{selection} selects CUDA architecture {recipe_arch!r}, "
                          f"but the host file specifies {host['cuda_arch']!r}")
     key = args.resolved_recipe.get('bundle_artifact')
     alias = Path(path).parent / 'bundles' / key if key else None

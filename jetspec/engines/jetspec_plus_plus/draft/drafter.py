@@ -49,6 +49,7 @@ from jetspec.engines.jetspec_plus_plus.wire.contract import Offset
 from jetspec.engines.jetspec_plus_plus.wire.contract import TokenBuffers
 from jetspec.engines.jetspec_plus_plus.runtime.config_values import config_values
 from jetspec.engines.jetspec_plus_plus.runtime.launch_env import environment_name
+from jetspec.engines.jetspec_plus_plus.runtime.read_log import write_log_line
 
 
 Mode = Literal["token", "kth", "noise"]
@@ -1463,19 +1464,16 @@ class AdapterBatchCache:
             if dump:
                 graph.debug_dump(f"{dump}/adapter-c{bucket}-k{keys_total}-q{Q}.dot")
             entry["graph"] = graph
-            print(f"BATCH_DRAFT_GRAPH_CAPTURE adapter bucket={bucket} keys={keys_total} Q={Q}",
-                  flush=True)
+            write_log_line(f"BATCH_DRAFT_GRAPH_CAPTURE adapter bucket={bucket} keys={keys_total} Q={Q}")
         entry["graph"].replay()
         if config_values(self.run_config).get('engine.engine_settings.slot_attn_check', '0') == '1' and not entry.get('checked'):
             from jetspec.engines.jetspec_plus_plus.kernels.attn_sm100 import slot_check_errors
             errors = slot_check_errors(len(state['blocks']))
-            print(f'SLOT_ATTN_CHECK C={bucket} keys={keys_total} Q={Q} errors={errors}',
-                  flush=True)
+            write_log_line(f'SLOT_ATTN_CHECK C={bucket} keys={keys_total} Q={Q} errors={errors}')
             entry['checked'] = True
         if config_values(self.run_config).get('engine.engine_settings.adapter_fuse_check', '0') == '1' and not entry.get('fuse_checked'):
             errors = self._c1_fused_module().block_check_errors(len(state['blocks']))
-            print(f'ADAPTER_FUSE_CHECK C={bucket} keys={keys_total} Q={Q} errors={errors}',
-                  flush=True)
+            write_log_line(f'ADAPTER_FUSE_CHECK C={bucket} keys={keys_total} Q={Q} errors={errors}')
             entry['fuse_checked'] = True
         return entry["output"][:count]
 
@@ -2305,13 +2303,52 @@ class AdapterCachedQuery:
                 add_norm = t1_ops.add_norm_operation(add_norm)
             if t1 == 'dense':
                 attend = t1_ops.query
+        settings = config_values(self.run_config)
+        # draft_mlp_fused: one SM100 launch per MLP block, marked at load (kernels/fused_mlp_block.py)
+        fused_mlp = None
+        if getattr(self, '_draft_mlp_fused', False):
+            from jetspec.engines.jetspec_plus_plus.kernels import fused_mlp_block as fused_mlp
+        direct_query = None
+        if settings.get('engine.engine_settings.adapter_direct_attention', '0') == '1' and not use_len_attention:
+            from jetspec.engines.jetspec_plus_plus.kernels.adapter import adapter_attention_fused
+
+            if keys_total > 2048:
+                write_log_line('TRIM_DECLINED setting=adapter_direct_attention site=query reason=keys_over_2048')
+            elif adapter_attention_fused.supports_rows(embeddings, Q, max_rows=64):
+                direct_query = adapter_attention_fused.direct_query
+            else:
+                write_log_line('TRIM_DECLINED setting=adapter_direct_attention site=query reason=operands')
         silu_mul = fused._silu_mul_extension().silu_mul if fold else None
         if kernel_enabled('draft_fuse_w1', '1') and not _native_gemms_allowed():
             from jetspec.engines.jetspec_plus_plus.kernels.nvfp4 import producers as w1
             norm, add_norm = w1.rms_norm, w1.add_norm
+        mlp_norm = add_norm  # draft_mlp_pdl: the norm before each fused MLP block releases it early
+        if fused_mlp is not None and fold:
+            from jetspec.engines.jetspec_plus_plus.kernels import fused_mlp_pdl
+            mlp_norm = fused_mlp_pdl.release(add_norm, site='adapter_query', triton_path=t1 is not None, rows=(16, 64))
         w5 = self._draft_w5 if kernel_enabled('draft_fuse_w5', '1') else None
+        fuse_append_cache = False
+        w5_append_norm = False
         if w5 is not None:
             from jetspec.engines.jetspec_plus_plus.draft.gamma_fold import project as project_w5
+
+            append_norm = settings.get('engine.engine_settings.adapter_w5_append_norm', '0') == '1'
+            append_cache = settings.get('engine.engine_settings.adapter_w5_append_cache', '0') == '1'
+            if append is not None and (append_norm or append_cache):
+                from jetspec.engines.jetspec_plus_plus.kernels.adapter.adapter_attention_fused import supports_rows
+                from jetspec.engines.jetspec_plus_plus.runtime.engine import current_engine
+
+                if (current_engine().precision_draft == 'bf16'
+                        and supports_rows(u, Q + append[0].shape[1], max_rows=128)):
+                    if append_norm:
+                        from jetspec.engines.jetspec_plus_plus.draft.gamma_fold import project_append_norm
+
+                        project_w5 = project_append_norm
+                        w5_append_norm = True
+                    fuse_append_cache = (
+                        append_cache and len(append) == 5 and append[0].shape[1] == Q
+                        and rotary_positions is not None and window_slots is not None
+                        and append[1] is cos and append[2] is sin)
         span_fused = (kernel_enabled('c1_span_kv_fused', '1')
                       and hasattr(self, "_c1_span_kv") and w5 is None)
         ew_fused = (kernel_enabled('adapter_ew_fused', '1')
@@ -2328,7 +2365,7 @@ class AdapterCachedQuery:
                 and not kernel_enabled('c1_gluon', '1')
                 and not kernel_enabled('fused_qkv', '1')
                 and not span_fused
-                and w5 is None
+                and w5 is None and direct_query is None
                 and not flashinfer_enabled(embeddings.device, embeddings.dtype)):
             # the C++ loop handles both served window sizes.
             looped = self._d1_lean_loop(fused, norm, add_norm, silu_mul, u, cos, sin, cos0, sin0,
@@ -2352,6 +2389,10 @@ class AdapterCachedQuery:
             if c1_gluon.available(u):
                 head_ops = c1_gluon
         plan = self._d1_lean_plan()
+        if Q == 16 and w5 is not None:
+            plan = getattr(self, '_smallm_kn_plan', plan)
+            if append is not None and append[0].shape[1] == Q:
+                w5 = getattr(self, '_smallm_kn_spans', w5)
         flash_plan = None
         if allow_flashinfer and flashinfer_enabled(
                 embeddings.device, embeddings.dtype, chain=window_slots is not None):
@@ -2363,21 +2404,62 @@ class AdapterCachedQuery:
         kv_sources, kv_first = ((None, None))
         span_projected = None
         w5_first, w5_parts = 0, None
+        batched_qk = None
+        if getattr(self, '_draft_adapter_qk_batched', False):
+            # draft_adapter_qk_batched: this call's own route, recorded (draft/adapter_qk_batched.py)
+            from jetspec.engines.jetspec_plus_plus.draft import adapter_qk_batched
+            batched_qk = adapter_qk_batched.route('query', self, adapter_qk_batched.query_decline(
+                self, u, Q, window_slots, w5=w5, qk_fused=qk_fused, rope_norm=rope_norm, flash_plan=flash_plan,
+                attention=direct_query is not None or use_len_attention, append=append,
+                fuse_append_cache=fuse_append_cache))
+        # draft_trim_adapter: each fused MLP block also normalizes for the next layer (kernels/adapter/trim_adapter.py)
+        trim, trim_ready, trim_packed, trim_spans = None, None, None, ()
+        if fused_mlp is not None and w5 is not None:
+            from jetspec.engines.jetspec_plus_plus.kernels.adapter import trim_adapter
+            trim = trim_adapter.start('adapter_query', self.run_config, self, u)
+            if trim is not None:
+                trim_spans = tuple(sorted(w5))
+                if (w5_append_norm and append is not None and trim_spans[0] == 0
+                        and len({w5[first].eps for first in trim_spans}) == 1):
+                    trim_packed = trim.append_pre_norms(
+                        u, w5[0].unit, w5[0].eps,
+                        append[0].reshape(-1, self.hspace_dim // u.shape[-1], u.shape[-1]),
+                        [w5[first].index for first in trim_spans])
+        # draft_trim_mlpnorm: the O-projection adds the residual and the MLP block applies the post-attention norm
+        # (kernels/adapter/trim_mlpnorm.py)
+        from jetspec.engines.jetspec_plus_plus.kernels.adapter import trim_mlpnorm
+        mlpnorm = trim_mlpnorm.for_loop(self.run_config, self, u, site='query',
+                                        ready=fold and fused_mlp is not None)
         blocks = enumerate(plan)
         for block, (index, in_w, in_eps, q_w, qn_w, qn_eps, kvn_w, kvn_eps, k_w, kn_w, kn_eps,
                     v_w, o_w, post_w, post_eps, gate_w, up_w, down_w, heads, kv_heads,
                     groups, head_dim, scaling) in blocks:
             new_kv_group = kv_first is None or plan[kv_first][0] != index
             ew_source = None
+            pending_append = None
             w5_start = w5 is not None and block in w5
             if w5_start:
                 span = w5[block]
                 dirty = (append[0].reshape(-1, self.hspace_dim // u.shape[-1], u.shape[-1])[
                          :, span.index] if append is not None else None)
-                u, w5_parts = project_w5(span, fused, u, pending, dirty,
-                                         qk_fused=qk_fused and rope_norm)
+                if trim is not None and (trim_ready is not None or (
+                        trim_packed is not None and block == 0 and pending is None)):
+                    # project_append_norm's query layout, or gamma_fold.project's dense one
+                    contiguous_query = not (w5_append_norm and qk_fused and rope_norm
+                                            and kernel_value('draft_fuse_w5c', '0') == '1')
+                    u, w5_parts = trim.project_ready(
+                        span, trim_ready if trim_ready is not None else (trim_packed[0], u),
+                        contiguous_query=contiguous_query)
+                else:
+                    u, w5_parts = project_w5(span, fused, u, pending, dirty,
+                                             qk_fused=qk_fused and rope_norm)
+                trim_ready = None
                 w5_first = block
-                if append is not None:
+                if batched_qk is not None and not batched_qk.attempt('query', lambda: batched_qk.write_cache(
+                        self, block, span.stop, w5_parts, cos, sin, window_slots, Q, kn_eps,
+                        positions=rotary_positions, append=append))[0]:
+                    batched_qk = None  # the writer raised: this stream and the rest of the call take the existing route
+                if batched_qk is None and append is not None:
                     layer = self._c1_blocks[block][1]
                     if kernel_value('draft_fuse_w5c', '0') == '1':
                         width = span.widths[1]
@@ -2388,14 +2470,19 @@ class AdapterCachedQuery:
                     else:
                         appended_key = torch.stack(w5_parts[1::2])[:, :dirty.shape[0]]
                         appended_value = torch.stack(w5_parts[2::2])[:, :dirty.shape[0]]
-                    fused.folded_append_kv_into_cache(
-                        appended_key, appended_value, self._c1_fast_k_norm[block:span.stop],
-                        append[1], append[2], append[3],
-                        self._c1_fast_key_cache[block:span.stop],
-                        self._c1_fast_value_cache[block:span.stop],
-                        layer.k_norm.variance_epsilon, layer.num_key_value_heads,
-                        layer.num_key_value_groups, layer.head_dim,
-                        **({'rotary_positions': append[4]} if len(append) == 5 else {}))
+                    append_weights = self._c1_fast_k_norm[block:span.stop]
+                    append_key_cache = self._c1_fast_key_cache[block:span.stop]
+                    append_value_cache = self._c1_fast_value_cache[block:span.stop]
+                    if fuse_append_cache and qk_fused and rope_norm and head_dim == 128:
+                        pending_append = (appended_key, appended_value, append_weights,
+                                          append[3], append[4], append_key_cache, append_value_cache)
+                    else:
+                        fused.folded_append_kv_into_cache(
+                            appended_key, appended_value, append_weights, append[1], append[2],
+                            append[3], append_key_cache, append_value_cache,
+                            layer.k_norm.variance_epsilon, layer.num_key_value_heads,
+                            layer.num_key_value_groups, layer.head_dim,
+                            **({'rotary_positions': append[4]} if len(append) == 5 else {}))
             elif w5 is None and ew_fused and (kv_stack is None or new_kv_group):
                 span = 1
                 if kv_stack is not None:
@@ -2413,6 +2500,9 @@ class AdapterCachedQuery:
                     ew_source = pre_sources[0]
                 else:
                     kv_sources, kv_first = pre_sources, block
+            elif trim_ready is not None:
+                normed, u = trim_ready
+                trim_ready = None
             elif pending is None:
                 normed = norm(u, in_w, in_eps)
             else:
@@ -2422,7 +2512,20 @@ class AdapterCachedQuery:
                 window, current = u, index
             fused_rope = rope_norm and head_dim == 128
             projected_q = (w5_parts[0][-Q:] if w5_start else draft_linear(normed, q_w))
-            if fused_rope:
+            attended = None
+            if batched_qk is not None:
+                # The query prologue reads the projected rows directly; the stream-start writer wrote the cache rows
+                # (nothing launches between here and the existing attention below on this route).
+                k, v = self._c1_kv[block]
+                ok, attended = batched_qk.attempt('query', lambda: batched_qk.query(
+                    projected_q, heads, qn_w, cos, sin, qn_eps, k[:, :, :keys_total], v[:, :, :keys_total],
+                    scaling, mask=aligned, length=chain_length if use_len_attention else None,
+                    positions=rotary_positions))
+                if not ok:
+                    batched_qk = None  # this layer's Q and cache rows, and the rest of the call: the existing route
+            if batched_qk is not None:
+                q = None
+            elif fused_rope:
                 q = (fused.query_output(projected_q, heads, Q, head_dim) if qk_fused and query_layout
                      else projected_q.new_empty((1, heads, Q, head_dim)))
                 if not qk_fused:
@@ -2500,30 +2603,33 @@ class AdapterCachedQuery:
                     packed_kv[2], dim=-1)
                 if not (fused_rope and kernel_enabled('c1_kv_split_lean', '1')):
                     projected_key, projected_value = projected_key.contiguous(), projected_value.contiguous()
-            if fused_rope:
+            if fused_rope and batched_qk is None:
                 if (projected_value.stride() != projected_key.stride()
                         or key_out.stride() != value_out.stride() or key_out.stride(2) != 1):
                     raise ValueError("C1 LEAN cache write requires matching dense operands")
                 if qk_fused:
+                    extra = ({'rotary_positions': rotary_positions}
+                             if rotary_positions is not None else {})
+                    if pending_append is not None:
+                        extra['append'] = pending_append
                     loop_ext.qk_norm_rotary_cache(
                         projected_q, projected_key, projected_value, qn_w, kn_w, cos, sin,
                         q, key_out, value_out, Q, heads, kv_heads, groups,
                         qn_eps, kn_eps, window_slots,
                         fused.resolve_c1_qk_warps(Q, run_config=self.run_config),
-                        **({'rotary_positions': rotary_positions}
-                           if rotary_positions is not None else {}))
+                        **extra)
                 else:
                     head_ops.k_norm_rotary_cache(projected_key, projected_value, kn_w, cos0, sin0,
                                                  key_out, value_out, Q, kv_heads, groups, kn_eps,
                                                  window_slots)
-            else:
+            elif not fused_rope:
                 normalized_key = norm(projected_key.view(Q, kv_heads, head_dim), kn_w,
                                       kn_eps).view(Q, width)
                 if (projected_value.stride() != normalized_key.stride()
                         or key_out.stride() != value_out.stride() or key_out.stride(2) != 1):
                     raise ValueError("C1 LEAN cache write requires matching dense operands")
             if fused_rope:
-                pass  # the fused kernel wrote the key and value rows
+                pass  # The per-layer or stream-start kernel wrote the cache rows.
             elif window_slots is None:
                 launch(kv_kernel, (Q * heads,),
                        (normalized_key, projected_value, cos0, sin0, key_out, value_out, Q,
@@ -2536,7 +2642,12 @@ class AdapterCachedQuery:
                         window_slots, Q, kv_heads, groups, head_dim, normalized_key.stride(0),
                         key_out.stride(0), key_out.stride(1), triton_power(head_dim)),
                        num_warps=4, enable_fp_fusion=False)
-            if use_len_attention:
+            if attended is not None:
+                pass  # draft_adapter_qk_batched: the Q-prologue attention ran above
+            elif direct_query is not None and head_dim == 128:
+                attended = direct_query(
+                    q, k[:, :, :keys_total], v[:, :, :keys_total], aligned, scaling)
+            elif use_len_attention:
                 from jetspec.engines.jetspec_plus_plus.kernels.len_attention import attend as attend_len
                 if t1 == 'fused_len':
                     attend_len = t1_ops.query_length
@@ -2550,10 +2661,53 @@ class AdapterCachedQuery:
             else:
                 attended = attend_c1(q, k[:, :, :keys_total], v[:, :, :keys_total],
                                      scaling, flash_plan)
-            projected = draft_linear(attended.transpose(1, 2).reshape(Q, -1), o_w)
+            attended_rows = attended.transpose(1, 2).reshape(Q, -1)
+            pre, state = None, None
+            if mlpnorm is not None and mlpnorm.engages(plan, block):
+                # u is this stream's own residual: s = u + o from the GEMM, normalized inside the MLP block
+                # (every precondition is checked before u is written; a failed one keeps the existing launches)
+                state = mlpnorm.project_residual(attended_rows, u, o_w, (gate_w, up_w, down_w),
+                                                 (post_w, post_eps), owner='adapter_query', site='query')
+            if state is not None:
+                post, pre = state, (post_w, post_eps)
+            else:
+                projected = draft_linear(attended_rows, o_w)
             if fold:
-                post, state = add_norm(projected, u, post_w, post_eps)
-                if gate_up_pack:
+                if pre is None:
+                    # draft_mlp_pdl: mlp_norm releases this layer's fused MLP block early (draft_trim_mlpnorm's
+                    # folded layers, pre given, run no norm launch here)
+                    post, state = mlp_norm(projected, u, post_w, post_eps)
+                    if trim is not None:
+                        trim_ready = trim.next_ready(post, state, gate_w, up_w, down_w, following=block + 1,
+                                                     plan=plan, w5=w5, owner='adapter_query', packed=trim_packed,
+                                                     spans=trim_spans, append=append is not None)
+                    fused_pending = (fused_mlp.deferred(post, state, gate_w, up_w, down_w, owner='adapter_query')
+                                     if fused_mlp is not None and trim_ready is None else None)
+                else:
+                    trim_ready, fused_pending = mlpnorm.run_block(
+                        (lambda: trim.next_ready(state, state, gate_w, up_w, down_w, following=block + 1,
+                                                 plan=plan, w5=w5, owner='adapter_query', packed=trim_packed,
+                                                 spans=trim_spans, append=append is not None, pre=pre))
+                        if trim is not None else None,
+                        lambda: fused_mlp.deferred(state, state, gate_w, up_w, down_w, owner='adapter_query',
+                                                   pre=pre), site='query')
+                    if trim_ready is None and fused_pending is None:
+                        # the prenorm block declined: the existing norm of s, then the unfolded branch's MLP
+                        # route, draft_trim_adapter's next-layer norm first
+                        post, pre = norm(state, post_w, post_eps), None
+                        if trim is not None:
+                            trim_ready = trim.next_ready(post, state, gate_w, up_w, down_w, following=block + 1,
+                                                         plan=plan, w5=w5, owner='adapter_query',
+                                                         packed=trim_packed, spans=trim_spans,
+                                                         append=append is not None)
+                        if trim_ready is None:
+                            fused_pending = fused_mlp.deferred(post, state, gate_w, up_w, down_w,
+                                                               owner='adapter_query')
+                if trim_ready is not None:
+                    pending = None
+                elif fused_pending is not None:
+                    pending = fused_pending
+                elif gate_up_pack:
                     gate, up = gate_up_linear(post, self._refresh_gate_up_weights[block]).chunk(2, dim=-1)
                     pending = (draft_linear(silu_mul(gate, up), down_w), state)
                 else:
@@ -2736,7 +2890,8 @@ class AdapterGraphReplay:
                 step()
             self._c1_graphs[name] = graph
             self.c1_state["captures"] += 1
-            print(f"W259_C1_CAPTURE phase={name} batch=1 query={self._c1_embeddings.shape[1]} capacity={self._c1_capacity} lanes=16 ms={(time.perf_counter()-started)*1000:.3f}", flush=True)
+            write_log_line(f"W259_C1_CAPTURE phase={name} batch=1 query={self._c1_embeddings.shape[1]} "
+                           f"capacity={self._c1_capacity} lanes=16 ms={(time.perf_counter()-started)*1000:.3f}")
             # Eager and replay here use exactly the same shapes and operations.
             step()
             expected = ([self._c1_output.clone()] if name.startswith("query") else
@@ -3117,7 +3272,7 @@ class AdapterGraphReplay:
         if "extension" not in self._c1_graphs:
             self._graph_extend(embeddings.new_zeros(1, 1, self.hspace_dim),
                                torch.zeros(1, 1, device=embeddings.device, dtype=torch.long), 0, run_config=run_config)
-        print(f"W409_C1_QUERY_PREWARM rows={query_rows} extension=1", flush=True)
+        write_log_line(f"W409_C1_QUERY_PREWARM rows={query_rows} extension=1")
         return True
 
     @torch.inference_mode()
@@ -3138,10 +3293,10 @@ class AdapterGraphReplay:
             start_time = time.perf_counter()
             call()
             torch.cuda.synchronize()
-            print(f"KEYLEN_PREWARM stage={stage} bucket={bucket} tokens={tokens} "
-                  f"ms={(time.perf_counter() - start_time) * 1000:.3f} "
-                  f"allocated_delta={torch.cuda.memory_allocated() - before} "
-                  f"reserved_delta={torch.cuda.memory_reserved() - reserved}", flush=True)
+            write_log_line(f"KEYLEN_PREWARM stage={stage} bucket={bucket} tokens={tokens} "
+                           f"ms={(time.perf_counter() - start_time) * 1000:.3f} "
+                           f"allocated_delta={torch.cuda.memory_allocated() - before} "
+                           f"reserved_delta={torch.cuda.memory_reserved() - reserved}")
 
         top = self._c1_capacity + self._c1_dirty.shape[1]
         self._keylen_prewarming = True
@@ -3708,6 +3863,22 @@ class AdapterContextRefresh:
         from jetspec.engines.jetspec_plus_plus.kernels.attn_sm100 import attend
         from jetspec.engines.jetspec_plus_plus.kernels.attn_sm100 import attend_refresh
         from jetspec.engines.jetspec_plus_plus.kernels.attn_sm100 import flashinfer_enabled
+        settings = config_values(self.run_config)
+        use_direct_attention = (refresh_meta is not None
+                                and settings.get('engine.engine_settings.adapter_direct_attention', '0') == '1')
+        use_post_norm = settings.get('engine.engine_settings.adapter_refresh_post_norm', '0') == '1'
+        post_norm = add_norm
+        if refresh_meta is not None:
+            from jetspec.engines.jetspec_plus_plus.kernels.refresh.refresh_attn import attend as attend_lean_refresh
+        if use_direct_attention or use_post_norm:
+            from jetspec.engines.jetspec_plus_plus.kernels.adapter import adapter_attention_fused
+            from jetspec.engines.jetspec_plus_plus.runtime.engine import current_engine
+
+            if adapter_attention_fused.supports_rows(rows, tokens, max_rows=128):
+                if use_direct_attention:
+                    attend_lean_refresh = adapter_attention_fused.direct_refresh
+                if use_post_norm and current_engine().precision_draft == 'bf16':
+                    post_norm = fused.refresh_post_norm
         head_ops = loop_ext
         if kernel_enabled('c1_gluon', '1'):
             from jetspec.engines.jetspec_plus_plus.kernels.adapter import head_rope as c1_gluon
@@ -3748,6 +3919,13 @@ class AdapterContextRefresh:
             gate_up_linear = partial(draft_linear, implementation=self._adapter_gemm.linear)
         ew_fused = (kernel_enabled('adapter_ew_fused', '1')
                     or kernel_enabled('c1_glue_fused', '1'))
+        fused_mlp = None
+        if getattr(self, '_draft_mlp_fused', False):
+            from jetspec.engines.jetspec_plus_plus.kernels import fused_mlp_block as fused_mlp
+            # draft_mlp_pdl: the post-attention norm before each fused MLP block releases it early
+            from jetspec.engines.jetspec_plus_plus.kernels import fused_mlp_pdl
+            post_norm = fused_mlp_pdl.release(post_norm, site='adapter_refresh',
+                                              triton_path=post_norm == getattr(fused, 'refresh_post_norm', None))
         w5 = self._draft_w5 if kernel_enabled('draft_fuse_w5', '1') else None
         if w5 is not None:
             from jetspec.engines.jetspec_plus_plus.draft.gamma_fold import project as project_w5
@@ -3781,6 +3959,8 @@ class AdapterContextRefresh:
             ops = dict(norm=norm, add_norm=add_norm, silu_mul=silu_mul,
                        q_norm_rotary=loop_ext.q_norm_rotary,
                        k_norm_rotary_cache=loop_ext.k_norm_rotary_cache)
+            if post_norm is not add_norm:
+                ops['post_norm'] = post_norm
             if rows.is_cuda:
                 ops.update(native_norm=fused.native_entry(fused._wide_norm_extension(), 'rms_norm'),
                            native_add=fused.native_entry(fused._lean_ops_extension(), 'add_rms_norm'),
@@ -3793,7 +3973,6 @@ class AdapterContextRefresh:
             if finish:
                 ops['finish_streams'] = fused.finish_streams
             if refresh_meta is not None:
-                from jetspec.engines.jetspec_plus_plus.kernels.refresh.refresh_attn import attend as attend_lean_refresh
                 tune = kernel_enabled('refresh_attn_tune', '1')
                 ops['attention'] = lambda q, k, v, scale, groups: attend_lean_refresh(
                     q, k[:, ::groups, :keys_total], v[:, ::groups, :keys_total],
@@ -3816,9 +3995,26 @@ class AdapterContextRefresh:
                 ew_fused, finish)
         qk_fused = kernel_enabled('refresh_qk_fused', '1')
         query_layout = kernel_enabled('adapter_query_layout_fused', '1')
+        batched_qk = None
+        if getattr(self, '_draft_adapter_qk_batched', False):
+            # draft_adapter_qk_batched: this call's own route, recorded (draft/adapter_qk_batched.py)
+            from jetspec.engines.jetspec_plus_plus.draft import adapter_qk_batched
+            batched_qk = adapter_qk_batched.route('refresh', self, adapter_qk_batched.refresh_decline(
+                self, rows, tokens, start_slot, w5=w5, qk_fused=qk_fused,
+                direct=(use_direct_attention and not use_flashinfer
+                        and attend_lean_refresh is adapter_attention_fused.direct_refresh)))
+        # draft_trim_adapter: each fused MLP block also normalizes for the next layer (kernels/adapter/trim_adapter.py)
+        trim, trim_ready = None, None
+        lean_plan = self._d1_lean_plan()
+        if tokens == 64 and w5 is not None:
+            lean_plan = getattr(self, '_smallm_kn_plan', lean_plan)
+            w5 = getattr(self, '_smallm_kn_spans', w5)
+        if fused_mlp is not None and w5 is not None:
+            from jetspec.engines.jetspec_plus_plus.kernels.adapter import trim_adapter
+            trim = trim_adapter.start('adapter_refresh', self.run_config, self, rows, tokens)
         for block, (index, in_w, in_eps, q_w, qn_w, qn_eps, kvn_w, kvn_eps, k_w, kn_w, kn_eps,
                     v_w, o_w, post_w, post_eps, gate_w, up_w, down_w, heads, kv_heads,
-                    groups, head_dim, scaling) in enumerate(self._d1_lean_plan()):
+                    groups, head_dim, scaling) in enumerate(lean_plan):
             if head_dim != 128:
                 raise ValueError("JETSPEC_REFRESH_LEAN requires head_dim 128")
             new_kv_group = span_fused and block == kv_stop
@@ -3829,8 +4025,20 @@ class AdapterContextRefresh:
                     kv_stop += 1
             w5_start = w5 is not None and block in w5
             if w5_start:
-                u, w5_parts = project_w5(w5[block], fused, u, pending, qk_fused=qk_fused)
+                if trim_ready is not None:
+                    # the fused qk kernel reads query rows by stride: no dense copy
+                    u, w5_parts = trim.project_ready(w5[block], trim_ready, contiguous_query=not qk_fused,
+                                                     owner='adapter_refresh')
+                elif trim is not None:
+                    u, w5_parts = trim.project_rows(w5[block], fused, u, pending, contiguous_query=not qk_fused,
+                                                    owner='adapter_refresh')
+                else:
+                    u, w5_parts = project_w5(w5[block], fused, u, pending, qk_fused=qk_fused)
+                trim_ready = None
                 w5_first = block
+                if batched_qk is not None and not batched_qk.attempt('refresh', lambda: batched_qk.write_cache(
+                        self, block, w5[block].stop, w5_parts, cos, sin, start_slot, tokens, kn_eps))[0]:
+                    batched_qk = None  # the writer raised: this stream and the rest of the call take the existing route
             elif w5 is None and ew_fused and (not span_fused or new_kv_group):
                 normed, u, source = fused.ew_pre_norm(
                     u, window, in_w,
@@ -3841,6 +4049,9 @@ class AdapterContextRefresh:
                     kv_sources = source
                 else:
                     source = source[0]
+            elif trim_ready is not None:
+                normed, u = trim_ready
+                trim_ready = None
             elif pending is None:
                 normed = norm(u, in_w, in_eps)
             else:
@@ -3848,9 +4059,23 @@ class AdapterContextRefresh:
             if index != current:
                 outputs.append(u[:real])
                 window, current = u, index
-            q = (fused.query_output(u, heads, tokens, head_dim) if qk_fused and query_layout
-                 else u.new_empty((1, heads, tokens, head_dim)))
+            q = None
+            if batched_qk is None:
+                q = (fused.query_output(u, heads, tokens, head_dim) if qk_fused and query_layout
+                     else u.new_empty((1, heads, tokens, head_dim)))
             projected_q = w5_parts[0] if w5_start else linear(normed, q_w)
+            attended = None
+            if batched_qk is not None:
+                # The direct refresh's Q prologue reads the projected rows; the stream-start writer wrote the cache
+                # rows (nothing launches between here and the existing attention below on this route).
+                k, v = self._c1_kv[block]
+                ok, attended = batched_qk.attempt('refresh', lambda: batched_qk.refresh(
+                    projected_q, heads, qn_w, cos, sin, qn_eps,
+                    k[:, ::groups, :keys_total], v[:, ::groups, :keys_total], scaling, refresh_meta))
+                if not ok:
+                    batched_qk = None  # this layer's Q and cache rows, and the rest of the call: the existing route
+                    q = (fused.query_output(u, heads, tokens, head_dim) if qk_fused and query_layout
+                         else u.new_empty((1, heads, tokens, head_dim)))
             if not qk_fused:
                 head_ops.q_norm_rotary(projected_q, qn_w, cos, sin, q, tokens,
                                        heads, qn_eps)
@@ -3885,18 +4110,19 @@ class AdapterContextRefresh:
             else:
                 projected_value = linear(source, v_w)
                 projected_key = linear(source, k_w)
-            if qk_fused:
-                loop_ext.qk_norm_rotary_cache(projected_q, projected_key, projected_value,
-                    qn_w, kn_w, cos, sin, q, key_out, value_out, tokens, heads, kv_heads,
-                    groups, qn_eps, kn_eps, start_slot,
-                    fused.resolve_c1_qk_warps(tokens, run_config=self.run_config))
-            else:
-                head_ops.k_norm_rotary_cache(projected_key, projected_value, kn_w, cos0, sin0,
-                                             key_out, value_out, tokens, kv_heads, groups, kn_eps,
-                                             start_slot)
-            if refresh_meta is not None:
-                from jetspec.engines.jetspec_plus_plus.kernels.refresh.refresh_attn import attend as attend_lean_refresh
-
+            if batched_qk is None:
+                if qk_fused:
+                    loop_ext.qk_norm_rotary_cache(projected_q, projected_key, projected_value,
+                        qn_w, kn_w, cos, sin, q, key_out, value_out, tokens, heads, kv_heads,
+                        groups, qn_eps, kn_eps, start_slot,
+                        fused.resolve_c1_qk_warps(tokens, run_config=self.run_config))
+                else:
+                    head_ops.k_norm_rotary_cache(projected_key, projected_value, kn_w, cos0, sin0,
+                                                 key_out, value_out, tokens, kv_heads, groups, kn_eps,
+                                                 start_slot)
+            if attended is not None:
+                pass  # draft_adapter_qk_batched: the Q-prologue attention ran above
+            elif refresh_meta is not None:
                 attended = attend_lean_refresh(
                     q, k[:, ::groups, :keys_total], v[:, ::groups, :keys_total],
                     scaling, *refresh_meta, tune=kernel_enabled('refresh_attn_tune', '1'))
@@ -3909,9 +4135,18 @@ class AdapterContextRefresh:
                     q, k[:, :, :keys_total], v[:, :, :keys_total],
                     aligned[..., :keys_total].expand(1, heads, tokens, keys_total),
                     scaling)
-            projected = linear(attended.transpose(1, 2).reshape(tokens, -1), o_w)
-            post, state = add_norm(projected, u, post_w, post_eps)
-            if gate_up_pack:
+            attended_rows = attended.transpose(1, 2).reshape(tokens, -1)
+            post, state = post_norm(linear(attended_rows, o_w), u, post_w, post_eps)
+            if trim is not None:
+                trim_ready = trim.next_ready(post, state, gate_w, up_w, down_w, following=block + 1,
+                                             plan=lean_plan, w5=w5, owner='adapter_refresh')
+            fused_pending = (fused_mlp.deferred(post, state, gate_w, up_w, down_w, owner='adapter_refresh')
+                             if fused_mlp is not None and trim_ready is None else None)
+            if trim_ready is not None:
+                pending = None
+            elif fused_pending is not None:
+                pending = fused_pending
+            elif gate_up_pack:
                 gate, up = gate_up_linear(post, self._refresh_gate_up_weights[block]).chunk(2, dim=-1)
                 pending = (linear(silu_mul(gate, up), down_w), state)
             else:
@@ -4344,6 +4579,28 @@ class FrozenC1H2HAdapter(FrozenH2HAdapter):
         if (kernel_enabled('refresh_gateup_packed', '1')
                 or kernel_enabled('c1_gateup_packed', '1')):
             self.head._prepare_refresh_gate_up_pack()
+        from jetspec.engines.jetspec_plus_plus.kernels.fused_mlp_block import prepare_layers
+        # draft_mlp_fused: query blocks run at 16 rows, refresh blocks at 64
+        self.head._draft_mlp_fused = prepare_layers(
+            self.run_config, [layer.mlp for index, stream in enumerate(self.head.streams)
+                              for layer in (stream, *self.head.extra_stream_layers[index])],
+            (16, 64), owner=('adapter_query', 'adapter_refresh'))
+        # draft_trim_adapter: every precondition of the trimmed loops is checked here, before any capture
+        from jetspec.engines.jetspec_plus_plus.kernels.adapter.trim_adapter import prepare as prepare_trim
+        prepare_trim(self.run_config, self.head)
+        if self.head._draft_mlp_fused:
+            from jetspec.engines.jetspec_plus_plus.kernels.adapter import trim_mlpnorm
+            # draft_trim_mlpnorm: folded gate/up copies of the layers that read their stream's own residual; the
+            # query's 16 rows (the refresh's 64 stay on the existing path, kernels/adapter/trim_mlpnorm.py)
+            self.head._draft_trim_mlpnorm = trim_mlpnorm.prepare_layers(
+                self.run_config, [layer for layers in self.head.extra_stream_layers for layer in layers],
+                (16,), owner='adapter_query')
+        from jetspec.engines.jetspec_plus_plus.draft.adapter_qk_batched import prepare as prepare_batched_qk
+        prepare_batched_qk(self.run_config, self.head)
+        from jetspec.engines.jetspec_plus_plus.draft.smallm_kn import prepare as prepare_smallm_kn
+        prepare_smallm_kn(self.run_config, self.head)
+        from jetspec.engines.jetspec_plus_plus.draft.smallm_slab import prepare_adapter
+        prepare_adapter(self.run_config, self.head)
         if (kernel_enabled('draft_fuse_gm', '1') and not _native_gemms_allowed()
                 and not kernel_enabled('draft_fuse_w5', '1')):
             from jetspec.engines.jetspec_plus_plus.kernels.projections import prepare_c1_span_kv, prepare_grouped_kv
@@ -4741,7 +4998,7 @@ class JetSpecDrafter:
         if correction_path:
             correction_head = load_correction_head(
                 correction_path, device=device, dtype=next(head.parameters()).dtype, pins_path=pins_path)
-            print(f"JETSPEC_CORRECTION_HEAD={correction_path} rank={correction_head.rank}", flush=True)
+            write_log_line(f"JETSPEC_CORRECTION_HEAD={correction_path} rank={correction_head.rank}")
             run_manifest.record_file("correction_head", correction_path, run_config=run_config)
 
         if release is None:
@@ -4783,9 +5040,11 @@ class JetSpecDrafter:
         if kernel_enabled('refresh_inject_lean2', '1'):
             from jetspec.engines.jetspec_plus_plus.draft.refresh_inject import prepare
             prepare(head)
+        from jetspec.engines.jetspec_plus_plus.draft.smallm_kn import prepare_extensions
+        prepare_extensions(run_config, head.layers, head=head)
         if fresh_only:
             adapter = None
-            print("JETSPEC_ADAPTER=absent (fresh-only load)", flush=True)
+            write_log_line("JETSPEC_ADAPTER=absent (fresh-only load)")
         else:
             adapter = load_frozen_h2h_adapter(
                 config_path=adapter_config,
@@ -4796,7 +5055,7 @@ class JetSpecDrafter:
                 pins_path=pins_path,
             run_config=run_config)
             digest = adapter.assert_byte_identical()
-            print(f"JETSPEC_ADAPTER_STATE_SHA256={digest}", flush=True)
+            write_log_line(f"JETSPEC_ADAPTER_STATE_SHA256={digest}")
             round_nvfp4_weights(adapter.head, 'draft')
             check_rotary_agreement(head.rotary_emb.inv_freq, adapter.head.streams[0].rotary_emb.inv_freq,
                                    target_text_config=getattr(adapter.head, "target_text_config", None))

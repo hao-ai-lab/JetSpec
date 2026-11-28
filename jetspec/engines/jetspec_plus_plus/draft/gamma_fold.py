@@ -89,3 +89,14 @@ def project(span, fused, u, pending, append=None, *, qk_fused=False):
     pieces = draft_linear(normalized, span.weight).split(span.widths, dim=-1)
     # Native Q norm/rotary requires dense rows; K/V consumers accept strides.
     return state, (pieces[0].contiguous(), *pieces[1:])
+
+
+def project_append_norm(span, fused, u, pending, append, *, qk_fused=False):
+    """Project prefix taps and query rows after one packed BF16 normalization."""
+    from jetspec.engines.jetspec_plus_plus.runtime.kernel_profiles import kernel_value
+
+    normalized, state = fused.folded_append_pre_norm(u, span.unit, span.eps, pending, append)
+    query, *kv = draft_linear(normalized, span.weight).split(span.widths, dim=-1)
+    if not (qk_fused and kernel_value('draft_fuse_w5c', '0') == '1'):
+        query = query.contiguous()
+    return state, (query, *kv)

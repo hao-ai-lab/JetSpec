@@ -67,8 +67,6 @@ def parser():
 
 def jobs(args):
     model = MODELS[args.model]
-    if model == '27b' and args.hardware is not None and protocol.hardware_cuda_arch(args.hardware) != '10.0':
-        raise ValueError(f'Qwen3.8-27B Table 3 requires an sm100 hardware profile, got {args.hardware!r}')
     if args.arms:
         arms = args.arms.split(',')
     else:
@@ -90,6 +88,32 @@ def jobs(args):
     offsets = [int(o) for o in args.offsets.split(',')]
     if set(offsets) - set(OFFSETS) or len(set(offsets)) != len(offsets):
         raise ValueError('offsets must be distinct values from 0,32,64,96')
+    cuda_arch = None
+    if args.hardware is not None:
+        cuda_arch = protocol.hardware_cuda_arch(args.hardware)
+        if model == '27b' and cuda_arch != '10.0':
+            raise ValueError(f'Qwen3.8-27B Table 3 requires an sm100 hardware profile, got {args.hardware!r}')
+    elif model == '8b':
+        if args.host_values is not None:
+            cuda_arch = runner.load_host_values(args.host_values)['cuda_arch']
+        elif args.reduce_only:
+            # AR is always selected. Recover the architecture bound to the saved command.
+            saved = args.output_dir / benchmarks[0] / 'AR' / f'p{offsets[0]:03d}' / 'plan.json'
+            if saved.is_file():
+                plan = json.loads(saved.read_text())
+                cuda_arch = plan['runtime_recipe']['environment'].get('SSD_CUDA_ARCH')
+                args.hardware = plan.get('hardware_profile')
+        if cuda_arch == '10.0' and args.hardware is None:
+            args.hardware = protocol.sm100_host_profile()
+        if cuda_arch is None and not (args.resolve_only or args.reduce_only):
+            raise ValueError('8B requires --hardware or cuda_arch in --host-values to select the GPU settings')
+    elif args.host_values is not None:
+        host_arch = runner.load_host_values(args.host_values)['cuda_arch']
+        protocol.validate_cuda_arch(host_arch)
+        if host_arch == '8.0':
+            raise ValueError('Qwen3.8-27B Table 3 requires an sm100 hardware profile')
+    protocol.validate_cuda_arch(cuda_arch)
+    args._cuda_arch = cuda_arch
     for dataset in benchmarks:
         for arm in known:
             if arm not in arms and arm != 'AR':
@@ -99,6 +123,8 @@ def jobs(args):
                            devices=args.devices if protocol.gpus(model, arm) == 2 else devices[0])
                 if args.verify_cut and arm in protocol.VERIFY_CUT_ARMS:
                     job['verify_cuts'] = list(dict.fromkeys(args.verify_cut))
+                if protocol.draft_preset(job, cuda_arch):
+                    job['tuned_draft'] = True
                 yield job
 
 
@@ -126,7 +152,8 @@ def prepare(job, directory, args, *, write_prompts=True):
     if write_prompts and not args.reduce_only:
         write_json(prompts, group)
     record = protocol.read_record(job, directory / 'read.json', args.output_dir / 'compiler-cache',
-                                  cpu_pin=args.cpu_pin, hardware=args.hardware)
+                                  cpu_pin=args.cpu_pin, hardware=args.hardware,
+                                  cuda_arch=getattr(args, '_cuda_arch', None))
     recipe = record['recipe']
     lookahead = max(runner.MIN_LOOKAHEAD, int(recipe['environment'].get('JETSPEC_BLOCK_SIZE_READ', '16')))
     needed = max(len(p['token_ids']) for p in group['prompts']) + 2048 + lookahead
@@ -150,10 +177,10 @@ def set_aside(directory):
     return target
 
 
-def launch_plan(job, argv, *, hardware=None):
+def launch_plan(job, argv, *, hardware=None, cuda_arch=None):
     args = runner._parser().parse_args(argv[3:])
     record = protocol.read_record(job, args.output_json, args.cache_root,
-                                  cpu_pin=args.cpu_pin, hardware=hardware)
+                                  cpu_pin=args.cpu_pin, hardware=hardware, cuda_arch=cuda_arch)
     plan = dict(**job, composition=record, runtime_recipe=record['recipe'], argv=argv)
     if hardware is not None:
         plan['hardware_profile'] = hardware
@@ -202,9 +229,8 @@ def reduce_directory(directory, job, source, *, requested_plan=None):
         protocol.validate_saved_plan(plan, requested_plan)
     record = plan['composition']
     cuda_arch = record['recipe']['cuda_arch']
-    if plan.get('hardware_profile') is None:
-        # Named profiles select the architecture. Legacy defaults let the host
-        # file supply it, including the documented 8B GB200 launch.
+    if plan.get('hardware_profile') is None and 'SSD_CUDA_ARCH' not in record['environment']:
+        # Legacy plans and the sealed 27B plans can take their architecture from the host.
         saved_args = runner._parser().parse_args(plan['argv'][3:])
         requested_args = runner._parser().parse_args(requested_plan['argv'][3:]) if requested_plan else None
         host_values = (requested_args.host_values if requested_args else None) or saved_args.host_values
@@ -232,6 +258,7 @@ def reduce_directory(directory, job, source, *, requested_plan=None):
     assert abs(eos['tau_eos']/native.get('tau_eos_stopped',native.get('tau_eos'))-1) < 1e-10, 'NATIVE_TAU_MISMATCH'
     result = dict(**job, **reduce_rows(rows), receipt=receipt)
     values = result['values']
+    values.update(measured.get('chain', {}).get('segment_events', {}))
     values['verify_host'] = values['verify']
     values['verify'] = values['target_verify_device_ms_mean']
     write_json(directory/'validated-reads.json', [receipt])
@@ -329,7 +356,7 @@ def run(args):
         directory = output / job['dataset'] / job['arm'] / f"p{job['offset']:03d}"
         resume = args.resume and not args.resolve_only and (directory/'read.json').exists()
         source, command = prepare(job, directory, args, write_prompts=not resume)
-        plan = launch_plan(job, command, hardware=args.hardware)
+        plan = launch_plan(job, command, hardware=args.hardware, cuda_arch=args._cuda_arch)
         plans.append(plan)
         if args.resolve_only:
             if not args.reduce_only:

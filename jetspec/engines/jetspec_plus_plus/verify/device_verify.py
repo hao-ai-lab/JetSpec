@@ -15,6 +15,127 @@ def prepare_single_verify_tensors(proposals, cached_tokens, block_table, block_s
     return proposals, positions, cu_q, cu_k, width, cached_tokens + width, slots
 
 
+class VerifyCandidateSlab:
+    """Four immutable uploads, retired by host selection and ordered after consumers."""
+
+    def __init__(self, words, *, device, first_id, storage=None, retire=None):
+        from threading import Condition
+        self.device = torch.device(device)
+        self.condition = Condition()
+        self.next_id = first_id
+        self.retired = first_id - 1
+        self.consumers = {}
+        self.uploads = [None] * 4
+        self.aborted = False
+        self.peer_written = storage is not None
+        self._retire = retire
+        if storage is not None:
+            if (storage.shape != (4 * words + 8,) or storage.dtype != torch.int64
+                    or storage.device != self.device or not storage.is_contiguous()):
+                raise ValueError('peer candidate slab requires contiguous int64 payload, versions and errors')
+            self.wires = storage[:4 * words].view(4, words)
+            self.versions = storage[4 * words:]
+            self.errors = self.versions[4:]
+        else:
+            self.wires = torch.empty((4, words), dtype=torch.int64, device=self.device)
+            self.versions = torch.zeros(4, dtype=torch.int64, device=self.device)
+            self.errors = None
+        self.abort_word = torch.zeros(1, dtype=torch.int64, device=self.device)
+        self.host = torch.empty((4, words), dtype=torch.int64, device='cpu',
+                                pin_memory=self.device.type == 'cuda')
+        self.host_versions = torch.empty(4, dtype=torch.int64, device='cpu',
+                                         pin_memory=self.device.type == 'cuda')
+        self.host_abort = torch.ones(1, dtype=torch.int64, device='cpu',
+                                    pin_memory=self.device.type == 'cuda')
+        self.stream = None
+        if self.device.type == 'cuda':
+            self.stream = torch.cuda.Stream(device=self.device)
+            # Only initialization depends on the verify stream. Waiting on it
+            # at upload time would deadlock behind the spinning selector.
+            self.stream.wait_stream(torch.cuda.current_stream(self.device))
+
+    @torch.inference_mode()
+    def upload(self, wire):
+        """Copy payload first and version last, without borrowing receiver storage."""
+        from contextlib import nullcontext
+        candidate_id = self.next_id
+        if self.peer_written:
+            # Host delivery still sequences the IDs and supplies the host selector.
+            # Only the draft stream may write the symmetric payload and version.
+            if self.aborted:
+                with self.condition:
+                    while self.aborted:
+                        self.condition.wait()
+            self.next_id += 1
+            return candidate_id
+        slot = candidate_id % 4
+        with self.condition:
+            while candidate_id - 4 > self.retired or self.aborted:
+                self.condition.wait()
+        uploaded = self.uploads[slot]
+        if uploaded is not None:
+            uploaded.synchronize()  # the pinned source may now be overwritten
+        consumer = self.consumers.pop(candidate_id - 4, None)
+        context = torch.cuda.stream(self.stream) if self.stream is not None else nullcontext()
+        with context:
+            if consumer is not None:
+                if self.stream is None:
+                    consumer.synchronize()
+                else:
+                    self.stream.wait_event(consumer)
+            self.host[slot].copy_(wire)
+            self.host_versions[slot] = candidate_id + 1
+            self.wires[slot].copy_(self.host[slot], non_blocking=self.stream is not None)
+            self.versions[slot:slot + 1].copy_(self.host_versions[slot:slot + 1],
+                                              non_blocking=self.stream is not None)
+            if self.stream is not None:
+                event = torch.cuda.Event(enable_timing=False)
+                event.record(self.stream)
+                self.uploads[slot] = event
+        self.next_id += 1
+        return candidate_id
+
+    def release_through(self, candidate_id):
+        with self.condition:
+            if candidate_id <= self.retired:
+                return
+            if self._retire is not None:
+                for old_id in sorted(key for key in self.consumers if key <= candidate_id):
+                    self.consumers.pop(old_id).synchronize()
+                self._retire(candidate_id)
+            self.retired = candidate_id
+            self.condition.notify_all()
+
+    @torch.inference_mode()
+    def abort(self):
+        """Stop the selector while keeping the ordered host reader alive."""
+        with self.condition:
+            self.aborted = True
+        if self.stream is None:
+            self.abort_word.copy_(self.host_abort)
+        else:
+            with torch.cuda.stream(self.stream):
+                self.abort_word.copy_(self.host_abort, non_blocking=True)
+
+    @torch.inference_mode()
+    def resume(self):
+        """After cancellation joins the selector, rearm the same wire and ID stream."""
+        if not self.aborted:
+            return
+        if self.stream is None:
+            self.abort_word.zero_()
+        else:
+            # Order the reset behind the abort copy even if the selector had
+            # already returned before it could observe that copy.
+            with torch.cuda.stream(self.stream):
+                self.abort_word.zero_()
+            self.stream.synchronize()
+        self.release_through(self.next_id - 1)
+        with self.condition:
+            self.aborted = False
+            self.condition.notify_all()
+
+
 def stage_single_verify_inputs(buffers, proposals, cached_tokens, block_table, block_size, *,
                                input_staged=False, fused=False):
     """Build one verify row in the replay buffers and return the staging path."""

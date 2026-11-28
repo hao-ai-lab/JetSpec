@@ -33,6 +33,9 @@ if str(METHOD_ROOT) not in sys.path:
 
 from jetspec.engines.jetspec_plus_plus.launch.records import read_fields
 from jetspec.engines.jetspec_plus_plus.runtime.launch_env import ENV_FIELDS, environment_name, serving_environment
+from jetspec.engines.jetspec_plus_plus.runtime.read_log import (
+    MALFORMED_LATE_ROW, PHASE_START, decode_record, log_lines, phase_lines, write_log_line,
+)
 
 
 class _RxProvenanceSubprocess:
@@ -564,6 +567,7 @@ def _condition_environment(environment, recipe):
     always = {
         "CUDA_VISIBLE_DEVICES", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
         "OPENBLAS_NUM_THREADS", "TORCHINDUCTOR_COMPILE_THREADS", "TORCHDYNAMO_DISABLE",
+        environment_name('engine', 'engine_settings.chain_segment_events'),
     }
     return {key: environment[key] for key in sorted(environment)
             if EXPERIMENT_NAME.match(key) or key in always or key in cache_names
@@ -968,7 +972,7 @@ def assert_run_manifest(output, log, expected_threshold):
     if not path.is_file():
         raise RuntimeError(f"missing run manifest: {path}")
     manifest = json.loads(path.read_text(encoding="utf-8"))
-    lines = [line for line in log.splitlines() if line.startswith("RUN_MANIFEST ")]
+    lines = [line for line in log_lines(log) if line.startswith("RUN_MANIFEST ")]
     if len(lines) != 1:
         raise RuntimeError(f"expected one RUN_MANIFEST line, found {len(lines)}")
     match = RUN_MANIFEST.fullmatch(lines[0])
@@ -1772,51 +1776,92 @@ def private_mps_root(base, gpu_uuid, output):
     return root
 
 
-def _parse_deadlines(log):
+def _parse_deadlines(log, *, late_candidate_keys=()):
     phases = {}
-    active = None
-    for line in log.splitlines():
-        if line.startswith("SERVE_READ_PHASE_START "):
-            active = line.split(" ", 1)[1]
+    seen = set()
+    for line, active, _, after_measured in phase_lines(log):
+        if line.startswith(PHASE_START):
             phases[active] = []
-        elif line.startswith("SERVE_READ_PHASE_END "):
-            active = None
-        elif active is not None and "W320_DEADLINE " in line:
-            # Rank-local stdout may append another process's line to this JSON record.
-            # Accept one complete JSON prefix, but still fail if that prefix is malformed.
+        elif (active is not None or (after_measured and late_candidate_keys)) and "W320_DEADLINE " in line:
             payload = line.split("W320_DEADLINE ", 1)[1]
-            record, _ = json.JSONDecoder().raw_decode(payload)
-            phases[active].append(record)
+            record = decode_record(payload, after_measured=after_measured)
+            if record is MALFORMED_LATE_ROW:
+                continue
+            if active is not None:
+                phases[active].append(record)
+                if active == "measured" and late_candidate_keys:
+                    seen.add((record["seq_id"], record["round_id"]))
+            else:
+                key = record["seq_id"], record["round_id"]
+                if key in late_candidate_keys and key not in seen:
+                    phases["measured"].append(record)
+                    seen.add(key)
     return phases
 
 
-def chain_proposals(log):
+def _chain_candidate_key(record):
+    return record["seq_id"], record.get("published_round", record["round"])
+
+
+def chain_late_candidate_keys(metrics, environment):
+    if not any(environment.get(environment_name('engine', 'engine_settings.' + setting)) == "1"
+               for setting in ('draft_host_fast', 'verify_launch_ahead')):
+        return set()
+    # Draft accounting can follow phase end after the verifier consumes the candidate.
+    return {(row["seq_id"], row["candidate_round"])
+            for row in metrics["jetspec_round_records"]
+            if row.get("candidate_round") not in (None, 0)}
+
+
+def chain_late_publication_keys(metrics, candidate_keys, *, draft_host_fast):
+    """Include the publication triggered by each host-fast round, even at EOS."""
+    keys = set(candidate_keys)
+    if draft_host_fast:
+        keys.update((row["seq_id"], row["round"] + 1)
+                    for row in metrics.get("jetspec_round_records", ()) if "round" in row)
+    return keys
+
+
+def _chain_record_for_phase(line, marker, in_measured_phase, late_candidate_keys, seen):
+    if (in_measured_phase or late_candidate_keys) and marker in line:
+        record = decode_record(line.split(marker, 1)[1], after_measured=not in_measured_phase)
+        if record is MALFORMED_LATE_ROW:
+            return None
+        key = _chain_candidate_key(record)
+        if in_measured_phase:
+            seen.add(key)
+            return record
+        # Late keys open only after the measured phase ends, and each joins once.
+        if key in late_candidate_keys and key not in seen:
+            seen.add(key)
+            return record
+    return None
+
+
+def chain_phase_records(log, marker, *, late_candidate_keys=()):
+    seen = set()
+    for line, _, in_measured_phase, after_measured in phase_lines(log):
+        late = late_candidate_keys if after_measured else ()
+        record = _chain_record_for_phase(line, marker, in_measured_phase, late, seen)
+        if record is not None:
+            yield record
+
+
+def chain_proposals(log, *, late_candidate_keys=()):
     """Join chain publications using host-visible rounds without inventing row counts."""
-    rows = []
-    phased = "SERVE_READ_PHASE_START " in log
-    active = None
-    for line in log.splitlines():
-        if line.startswith("SERVE_READ_PHASE_START "):
-            active = line.split(" ", 1)[1]
+    rows = {}
+    # CHAIN_FALLBACK reports the recovery path. CHAIN_ROUND reports its publication.
+    for record in chain_phase_records(log, "CHAIN_ROUND ", late_candidate_keys=late_candidate_keys):
+        key = _chain_candidate_key(record)
+        if key in rows:
             continue
-        if line.startswith("SERVE_READ_PHASE_END "):
-            active = None
-            continue
-        if phased and active != "measured":
-            continue
-        for marker in ("CHAIN_ROUND ", "CHAIN_FALLBACK "):
-            if marker not in line:
-                continue
-            record, _ = json.JSONDecoder().raw_decode(line.split(marker, 1)[1])
-            config = record.get("config", "capacity_fallback")
-            candidate_round = record.get("published_round", record["round"])
-            rows.append({"seq_id": record["seq_id"],
-                         "candidate_round": candidate_round,
-                         "pass_label": config, "rows_published": None,
-                         "rows_requested": None, "rows_truncated": None,
-                         "refresh_calls": int(config.endswith("-R1")), "chain": True})
-            break
-    return rows
+        seq_id, candidate_round = key
+        config = record["config"]
+        rows[key] = {"seq_id": seq_id, "candidate_round": candidate_round,
+                     "pass_label": config, "rows_published": None,
+                     "rows_requested": None, "rows_truncated": None,
+                     "refresh_calls": int(config.endswith("-R1")), "chain": True}
+    return list(rows.values())
 
 
 def chain_t0_scope(recipe):
@@ -1828,31 +1873,49 @@ def chain_t0_scope(recipe):
     return "sweep"
 
 
-def chain_round_summary(log, verify_metrics, *, require_t0=False, t0_scope="sweep"):
+def _segment_event_medians(samples, identities):
+    values = {name: [] for name in ('draft_ms_p50', 'a_ms_p50', 'b1r_ms_p50')}
+    for seq_id, round_id, *timings in samples:
+        if (seq_id, round_id) in identities:
+            for series, timing in zip(values.values(), timings, strict=True):
+                if timing is not None:
+                    series.append(timing)
+    if values['draft_ms_p50']:
+        return {'segment_events': {name: statistics.median(series) if series else None
+                                   for name, series in values.items()}}
+    return {}
+
+
+def chain_round_summary(log, verify_metrics, *, require_t0=False, t0_scope="sweep",
+                        late_candidate_keys=(), draft_host_fast=False):
     """Audit the served chain's single sync and expose its launch mix and LATEs."""
+    # Paper timing charges a draft to the verifier round that triggered it,
+    # even when the verifier never uses that draft as a candidate.
+    publication_keys = chain_late_publication_keys(verify_metrics, late_candidate_keys,
+                                                   draft_host_fast=draft_host_fast)
     records = []
+    late_timing_records = []
     fallbacks = []
-    phased = "SERVE_READ_PHASE_START " in log
-    active = None
-    for line in log.splitlines():
-        if line.startswith("SERVE_READ_PHASE_START "):
-            active = line.split(" ", 1)[1]
-            continue
-        if line.startswith("SERVE_READ_PHASE_END "):
-            active = None
-            continue
+    samples = []
+    seen = {"CHAIN_ROUND ": set(), "CHAIN_FALLBACK ": set()}
+    for line, _, in_measured_phase, after_measured in phase_lines(log):
         if "W320_FALLBACK " in line:
             raise RuntimeError("chain read entered W320_FALLBACK")
-        if phased and active != "measured":
+        if "CHAIN_SEGMENT_EVENTS " in line:
+            rows = decode_record(line.split("CHAIN_SEGMENT_EVENTS ", 1)[1],
+                                 after_measured=after_measured)
+            if rows is not MALFORMED_LATE_ROW:
+                samples.extend(rows)
             continue
-        if "CHAIN_ROUND " in line:
-            payload = line.split("CHAIN_ROUND ", 1)[1]
-            record, _ = json.JSONDecoder().raw_decode(payload)
-            records.append(record)
-        if "CHAIN_FALLBACK " in line:
-            payload = line.split("CHAIN_FALLBACK ", 1)[1]
-            record, _ = json.JSONDecoder().raw_decode(payload)
-            fallbacks.append(record)
+        late = publication_keys if after_measured else ()
+        for marker, population in (("CHAIN_ROUND ", records), ("CHAIN_FALLBACK ", fallbacks)):
+            record = _chain_record_for_phase(line, marker, in_measured_phase, late, seen[marker])
+            if record is not None:
+                if (marker == "CHAIN_ROUND " and not in_measured_phase
+                        and _chain_candidate_key(record) not in late_candidate_keys):
+                    late_timing_records.append(record)
+                else:
+                    population.append(record)
     if not records:
         raise RuntimeError("chain read emitted no CHAIN_ROUND records")
     previous = {}
@@ -1896,10 +1959,13 @@ def chain_round_summary(log, verify_metrics, *, require_t0=False, t0_scope="swee
         # with its independent eager shadow using the existing exact checks.
         summary["t0_scope"] = "read"
     lite = [[record['seq_id'], record['published_round'], *record['lite']]
-            for record in records if 'lite' in record]
+            for record in records + late_timing_records if 'lite' in record]
     if lite:
         from jetspec.engines.jetspec_plus_plus.runtime.round_timing import pack
         summary['anatomy_lite'] = pack(lite)
+    if samples:
+        identities = {(row['seq_id'], row['round']) for row in records if row['round'] > 0}
+        summary.update(_segment_event_medians(samples, identities))
     return summary
 
 
@@ -2540,14 +2606,13 @@ STARTUP_MARKERS = (("W240_CAPTURE", "ms"), ("W259_C1_CAPTURE", "ms"), ("KEYLEN_P
 def _startup_stamp(stage):
     """SERVE_READ_STARTUP_TIMING=1: one host stamp per startup stage of the read child."""
     if os.environ.get("SERVE_READ_STARTUP_TIMING") == "1":
-        print("SERVE_READ_STARTUP " + json.dumps({"stage": stage, "t": time.perf_counter()}),
-              flush=True)
+        write_log_line("SERVE_READ_STARTUP " + json.dumps({"stage": stage, "t": time.perf_counter()}))
 
 
 def startup_summary(log):
     """Stage walls between the child's stamps plus the capture/prewarm lines' own ms."""
     stamps = []
-    for line in log.splitlines():
+    for line in log_lines(log):
         if line.startswith("SERVE_READ_STARTUP "):
             stamps.append(json.loads(line.split(" ", 1)[1]))
     if not stamps:
@@ -2578,8 +2643,9 @@ def record_target_autotune(target, *, run_config=None):
     unpinned = not bool(setting(run_config, 'engine.engine_settings.c1_compile_pin'))
     run_manifest.record_value("target_triton_autotune_unpinned", unpinned, run_config=run_config)
     if unpinned:
-        print("WARNING: target uses Triton-autotuned kernels without a compile pin; "
-              "outputs depend on the Triton cache.", flush=True)
+        write_log_line(
+            "WARNING: target uses Triton-autotuned kernels without a compile pin; "
+            "outputs depend on the Triton cache.")
 
 
 def prewarm_target_prefill(runner, prompts, sequential):
@@ -2589,7 +2655,7 @@ def prewarm_target_prefill(runner, prompts, sequential):
     for batch in batches:
         runner.call('run_cold_prefill', batch)
     if sequential:
-        print(f'TARGET_PREFILL_SHAPE_PREWARM lengths={sorted(set(lengths))}', flush=True)
+        write_log_line(f'TARGET_PREFILL_SHAPE_PREWARM lengths={sorted(set(lengths))}')
 
 
 def recipe_model_entry(recipe, config_read=None, *, root=ROOT):
@@ -2707,7 +2773,7 @@ def _child(plan_path, *, resident=None, run_config=None):
     original = bench.run_benchmark
     def run(args, llm, prompts, sampling_params):
         _startup_stamp("engine_ready")
-        print("SERVE_READ_PHASE_START cold", flush=True)
+        write_log_line("SERVE_READ_PHASE_START cold")
         cold_started = time.perf_counter()
         if resident is not None:
             torch.cuda.synchronize()
@@ -2764,14 +2830,14 @@ def _child(plan_path, *, resident=None, run_config=None):
             resident.warmed.add(plan.get('dataset'))
         bench.reset_metrics()
         cold_wall = time.perf_counter() - cold_started
-        print("SERVE_READ_PHASE_END cold", flush=True)
+        write_log_line("SERVE_READ_PHASE_END cold")
         from jetspec.engines.jetspec_plus_plus.serving.settings import setting
         audit_cache = (os.environ.get('SERVE_READ_STARTUP_TIMING') == '1'
                        or bool(setting(run_config, 'engine.engine_settings.c1_compile_pin')))
         if audit_cache:
             from jetspec.engines.jetspec_plus_plus.launch.cache import snapshot as cache_snapshot, changes as cache_changes
             cache_before = cache_snapshot(os.environ)
-        print("SERVE_READ_PHASE_START measured", flush=True)
+        write_log_line("SERVE_READ_PHASE_START measured")
         request_started = {}
         request_seconds = {}
         request_tokens = {}
@@ -2797,7 +2863,7 @@ def _child(plan_path, *, resident=None, run_config=None):
             llm.step = original_step
             if prebuilt is not None:
                 del llm.create_inference_step
-        print("SERVE_READ_PHASE_END measured", flush=True)
+        write_log_line("SERVE_READ_PHASE_END measured")
         output_check = measured_output_check(
             outputs, count=plan["count"], tokens=plan["tokens"],
             temperature=args.temp, seed=args.seed, stop_at_eos=args.stop_at_eos)
@@ -3433,16 +3499,17 @@ def _main(args, *, resident=None):
                 startup = startup_summary(done.stdout)
                 if startup is not None:
                     print("SERVE_READ_STARTUP_SUMMARY " + json.dumps(startup), flush=True)
-                if environment.get(environment_name('engine', 'engine_settings.chain_graph')) == "seg":
-                    measured["chain"] = chain_round_summary(
-                        done.stdout, measured["metrics"],
-                        require_t0=environment.get(environment_name('engine', 'engine_settings.chain_graph_check')) == "1",
-                        t0_scope=chain_t0_scope(recipe))
-                deadlines = _parse_deadlines(done.stdout).get("measured", [])
-                proposals = measured.pop("proposals")
                 chain = environment.get(environment_name('engine', 'engine_settings.chain_graph')) == "seg"
+                draft_host_fast = chain and environment.get(
+                    environment_name('engine', 'engine_settings.draft_host_fast')) == "1"
                 if chain:
-                    chain_rows = chain_proposals(done.stdout)
+                    late_candidate_keys = chain_late_candidate_keys(measured["metrics"], environment)
+                deadlines = _parse_deadlines(
+                    done.stdout, late_candidate_keys=late_candidate_keys if draft_host_fast else ()
+                ).get("measured", [])
+                proposals = measured.pop("proposals")
+                if chain:
+                    chain_rows = chain_proposals(done.stdout, late_candidate_keys=late_candidate_keys)
                     chain_keys = {(row["seq_id"], row["candidate_round"])
                                   for row in chain_rows}
                     proposals = [row for row in proposals
@@ -3452,6 +3519,17 @@ def _main(args, *, resident=None):
                     method, measured["metrics"], proposals, deadlines,
                     deadline_required=(environment.get(environment_name('engine', 'engine_settings.draft_deadline')) == "1"
                                        and not chain))
+                if chain:
+                    # Report a missing verifier join before general chain audit errors.
+                    measured["chain"] = chain_round_summary(
+                        done.stdout, measured["metrics"],
+                        require_t0=environment.get(environment_name('engine', 'engine_settings.chain_graph_check')) == "1",
+                        t0_scope=chain_t0_scope(recipe),
+                        late_candidate_keys=late_candidate_keys, draft_host_fast=draft_host_fast)
+                    if segment_events := measured["chain"].get("segment_events"):
+                        print("SERVE_READ_CHAIN_SEGMENT_SUMMARY " + json.dumps(segment_events), flush=True)
+                record_fields = read_fields(condition, done.stdout, getattr(args, "config_read", None),
+                                            draft_metrics=measured["metrics"] if draft_host_fast else None)
                 from jetspec.engines.jetspec_plus_plus.launch.records import compute_eos_stopped
                 from jetspec.engines.jetspec_plus_plus.launch.records import ROUND_METHODS
                 eos_stopped = (compute_eos_stopped(
@@ -3480,7 +3558,7 @@ def _main(args, *, resident=None):
                     or entry["role"].startswith(("blockhead/", "blockhead_kit/"))
                     or entry["role"] in ("pins", "target_release_weights")})
                 read = {
-                    **read_fields(condition, done.stdout, getattr(args, "config_read", None)),
+                    **record_fields,
                     "process_index": index, "campaign_cold": index == 0,
                     "included_in_timing": index != 0, "output": str(run_output),
                     "rendezvous_port": child_environment.get("SSD_DIST_PORT"),

@@ -25,13 +25,19 @@ def lite_targets(metrics):
     for payload in metrics.get('anatomy_lite', []):
         rows = unpack(payload)
         spans = payload.get('target_verify_device', [None] * len(rows))
-        assert len(spans) == len(rows), 'ANATOMY_LITE_DEVICE_ALIGNMENT'
-        for row, span in zip(rows, spans):
+        prelaunched = payload.get('target_verify_prelaunched', [False] * len(rows))
+        assert len(spans) == len(prelaunched) == len(rows), 'ANATOMY_LITE_DEVICE_ALIGNMENT'
+        for row, span, ahead in zip(rows, spans, prelaunched):
             key = tuple(row[:2])
             assert key not in result, 'ANATOMY_LITE_DUPLICATE'
             assert row[10] is not None, 'ANATOMY_LITE_GPU_MISSING'
             assert row[2] <= row[5] <= row[6] <= row[9], 'ANATOMY_LITE_CLOCK_ORDER'
-            assert 0 <= row[10] <= (row[9]-row[2])/1e6 + .1, 'ANATOMY_LITE_GPU_RANGE'
+            start = row[2]
+            if ahead:
+                previous = result.get((row[0], row[1] - 1))
+                assert previous is not None and span is not None, 'ANATOMY_LITE_PRELAUNCH_ALIGNMENT'
+                start = previous[2]
+            assert 0 <= row[10] <= (row[9]-start)/1e6 + .1, 'ANATOMY_LITE_GPU_RANGE'
             result[key] = row
             if span is not None:
                 assert len(span) == len(VERIFY_DEVICE_FIELDS), 'ANATOMY_LITE_DEVICE_WIDTH'

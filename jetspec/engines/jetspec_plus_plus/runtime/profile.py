@@ -9,6 +9,7 @@ from jetspec.engines.jetspec_plus_plus.draft.method.schedule import FIXED_CONFIG
 from jetspec.engines.jetspec_plus_plus.runtime.engine import current_engine
 from jetspec.engines.jetspec_plus_plus.runtime.launch_env import environment_name
 from jetspec.engines.jetspec_plus_plus.runtime.config_values import config_values
+from jetspec.engines.jetspec_plus_plus.runtime.read_log import phase_lines
 
 
 def enabled(environ=None):
@@ -172,14 +173,8 @@ def read_counters(log, metrics):
     """Fail closed when launch evidence is missing; do not infer zero from settings."""
     counters = dict.fromkeys(CUT_COUNTERS, 0)
     records = []
-    active = None
-    phased = "SERVE_READ_PHASE_START " in log
-    for line in log.splitlines():
-        if line.startswith("SERVE_READ_PHASE_START "):
-            active = line.split(" ", 1)[1]
-        elif line.startswith("SERVE_READ_PHASE_END "):
-            active = None
-        if phased and active != "measured":
+    for line, _, in_measurement, _ in phase_lines(log):
+        if not in_measurement:
             continue
         if "EVAL_ROUND " in line:
             row, _ = json.JSONDecoder().raw_decode(line.split("EVAL_ROUND ", 1)[1])

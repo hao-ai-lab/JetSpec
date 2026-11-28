@@ -80,12 +80,15 @@ class RoundTiming:
         self.clock = clock
         self.pending = []
         self.verify_pending = []
+        self.prelaunched_rows = set()
         self.rows = []
         self.active = None
         self.events = None
         self.device_verify = False
         self.previous = None
         self.host_stamps = host_stamps
+        self.observations = []
+        self.round_observation = None
 
     def observe_device_verify(self, metrics):
         if self.host_stamps:
@@ -118,6 +121,13 @@ class RoundTiming:
         if self.host_stamps and self.active is not None:
             self.active[11][name] = self.clock()
 
+    def observe(self, name, value):
+        """Store a measured duration on the active round."""
+        if self.active is not None:
+            if self.round_observation is None:
+                self.round_observation = {}
+            self.round_observation[name] = value
+
     def close_step(self):
         if self.host_stamps and self.previous is not None:
             self.previous[11]['step_return'] = self.clock()
@@ -128,19 +138,34 @@ class RoundTiming:
             self.previous[11].update(native_step_start=round(started*1e9),
                                      native_step_end=round((started+duration)*1e9))
 
-    def gpu_begin(self, *, device_verify=False):
+    def gpu_begin(self, *, device_verify=False, prelaunch=False):
         if self.active is None:
             return
         if device_verify:
-            self.device_verify = True
-            self.events = (self.verify_pool.pop() if self.verify_pool else
-                           tuple(self.event_factory() for _ in range(5)))
-        elif self.pool:
-            self.events = self.pool.pop()
-        if self.events is not None:
-            self.events[0].record(self.stream)
+            events = (self.verify_pool.pop() if self.verify_pool else
+                      tuple(self.event_factory() for _ in range(5)))
+        else:
+            events = self.pool.pop() if self.pool else None
+        if events is not None:
+            events[0].record(self.stream)
+        if not prelaunch:
+            self.device_verify = device_verify
+            self.events = events
+            self.stamp('replay_start')
+        return events
+
+    def consume_prelaunch_gpu(self, events):
         self.stamp('replay_start')
-    def gpu_end(self):
+        self.stamp('logits_end')
+        self.events = events
+        self.device_verify = events is not None
+        if self.device_verify:
+            self.prelaunched_rows.add(tuple(self.active[:2]))
+
+    def gpu_end(self, *, prelaunch_events=None):
+        if prelaunch_events is not None:
+            prelaunch_events[1].record(self.stream)
+            return
         self.stamp('logits_end')
         if self.active is not None and self.events is not None:
             self.events[1].record(self.stream)
@@ -165,8 +190,15 @@ class RoundTiming:
         if self.events is not None:
             pending = self.verify_pending if self.device_verify else self.pending
             pending.append((self.active, self.events))
+        if self.round_observation is not None:
+            self.observations.append((*self.active[:2], self.round_observation))
+            self.round_observation = None
         self.active = self.events = None
         self.device_verify = False
+
+    def export_observations(self):
+        result, self.observations = self.observations, []
+        return result
 
     def export(self):
         self.drain()
@@ -189,6 +221,10 @@ class RoundTiming:
         if verify_rows:
             payload['target_verify_device'] = [
                 verify_rows.get(tuple(row[:2])) for row in self.rows]
+        if self.prelaunched_rows:
+            payload['target_verify_prelaunched'] = [
+                tuple(row[:2]) in self.prelaunched_rows for row in self.rows]
+            self.prelaunched_rows.clear()
         self.rows = []
         self.previous = None
         return payload

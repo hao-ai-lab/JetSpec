@@ -269,9 +269,79 @@ def validate_environment(environ=None, *, jetspec=True, max_num_seqs=1, warn=pri
     if environ.get('JETSPEC_TARGET_W1_PDL') == '1' and (
             environ.get('JETSPEC_TARGET_W1_GEMV') != '1' or environ.get('JETSPEC_VERIFY_W1_TRTLLM_DECODE') != '1'):
         problems.append('JETSPEC_TARGET_W1_PDL requires JETSPEC_TARGET_W1_GEMV and JETSPEC_VERIFY_W1_TRTLLM_DECODE')
+    if environ.get(_name('engine', 'engine_settings.chain_fence_free'), '0') == '1':
+        if (environ.get(_name('engine', 'engine_settings.chain_wait_lean'), '0') != '1'
+                or not context_append_enabled(environ)):
+            problems.append('JETSPEC_CHAIN_FENCE_FREE=1 requires JETSPEC_CHAIN_WAIT_LEAN=1 '
+                            'and context KV append')
+    if environ.get(_name('engine', 'engine_settings.chain_wait_lean'), '0') == '1':
+        if (not jetspec or max_num_seqs != 1
+                or environ.get(_name('engine', 'engine_settings.chain_graph')) != 'seg'
+                or any(environ.get(_name('engine', 'engine_settings.' + field), '0') != '1'
+                       for field in ('chain_host_lean', 'chain_post_lean',
+                                     'chain_prepost', 'chain_publish_fused'))):
+            problems.append('JETSPEC_CHAIN_WAIT_LEAN=1 requires the C=1 segmented JetSpec pair, '
+                            'JETSPEC_CHAIN_HOST_LEAN=1, JETSPEC_CHAIN_POST_LEAN=1, '
+                            'JETSPEC_CHAIN_PREPOST=1 and JETSPEC_CHAIN_PUBLISH_FUSED=1')
+        if (environ.get(_name('hardware', 'hardware_settings.rank_device_map')) != '0,1'
+                or any(environ.get(_name('hardware', 'hardware_settings.' + field))
+                       for field in ('shared_gpu_dist', 'draft_split',
+                                     'mps_draft_active_thread_percentage'))
+                or environ.get('CUDA_MPS_PIPE_DIRECTORY') or environ.get('CUDA_MPS_LOG_DIRECTORY')):
+            problems.append('JETSPEC_CHAIN_WAIT_LEAN=1 requires the pair placement (SSD_RANK_DEVICE_MAP=0,1)')
+    if environ.get(_name('engine', 'engine_settings.chain_miss_finish_late'), '0') == '1':
+        if any(environ.get(_name('engine', 'engine_settings.' + field), '0') != '1'
+               for field in ('chain_miss_redraft', 'chain_fence_free')):
+            problems.append('JETSPEC_CHAIN_MISS_FINISH_LATE=1 requires '
+                            'JETSPEC_CHAIN_MISS_REDRAFT=1 and JETSPEC_CHAIN_FENCE_FREE=1')
+    if environ.get(_name('engine', 'engine_settings.chain_bucket_ahead'), '0') == '1':
+        if any(environ.get(_name('engine', 'engine_settings.' + field), '0') != '1'
+               for field in ('chain_fence_free', 'chain_wait_lean')):
+            problems.append('JETSPEC_CHAIN_BUCKET_AHEAD=1 requires '
+                            'JETSPEC_CHAIN_FENCE_FREE=1 and JETSPEC_CHAIN_WAIT_LEAN=1')
+    if environ.get('JETSPEC_VERIFY_OVERLAP_BOOKKEEPING') == '1' and (
+            not jetspec or max_num_seqs != 1 or regime == 'eager'
+            or environ.get('JETSPEC_VERIFY_REFERENCE') == '1'
+            or environ.get('JETSPEC_VERIFY_DEVICE') != '1'
+            or environ.get('JETSPEC_VERIFY_PUBLISH_FIRST') != '1'):
+        problems.append('JETSPEC_VERIFY_OVERLAP_BOOKKEEPING=1 requires the N=1 JetSpec++ '
+                        'graphed pair with device verify and JETSPEC_VERIFY_PUBLISH_FIRST=1')
+    if environ.get('JETSPEC_VERIFY_N1_FASTLOOP') == '1' and (
+            environ.get('JETSPEC_VERIFY_OVERLAP_BOOKKEEPING') != '1'
+            or not jetspec or max_num_seqs != 1 or regime == 'eager'):
+        problems.append('JETSPEC_VERIFY_N1_FASTLOOP=1 requires the N=1 JetSpec++ '
+                        'graphed pair with JETSPEC_VERIFY_OVERLAP_BOOKKEEPING=1')
     from jetspec.engines.jetspec_plus_plus.runtime.profile import assert_uncut
     from jetspec.engines.jetspec_plus_plus.draft.block_geometry import block_width
     width = block_width(environ)
+    if environ.get('JETSPEC_VERIFY_LAUNCH_AHEAD') == '1':
+        required = ('JETSPEC_VERIFY_N1_FASTLOOP', 'JETSPEC_PAIR_OUTCOME_PUSH',
+                    'JETSPEC_CHAIN_MISS_REDRAFT', 'JETSPEC_ROWS', 'JETSPEC_ROWS_FAST')
+        missing = [name for name in required if environ.get(name) != '1']
+        if missing:
+            problems.append('JETSPEC_VERIFY_LAUNCH_AHEAD=1 requires ' +
+                            ', '.join(name + '=1' for name in missing))
+        if (not jetspec or max_num_seqs != 1 or width != 16 or regime == 'eager'
+                or environ.get('JETSPEC_HYBRID_PAIR') == '1'):
+            problems.append('JETSPEC_VERIFY_LAUNCH_AHEAD=1 requires a dense graphed b16 JetSpec++ pair')
+        if environ.get('JETSPEC_PAIR_OUTCOME_PUSH_CHECK') == '1':
+            problems.append('JETSPEC_VERIFY_LAUNCH_AHEAD=1 requires asynchronous pair outcome push')
+    if environ.get('JETSPEC_VERIFY_PLAN_TABLE') == '1' and (
+            not jetspec or environ.get('JETSPEC_VERIFY_LAUNCH_AHEAD') != '1'):
+        problems.append('JETSPEC_VERIFY_PLAN_TABLE=1 requires JETSPEC_VERIFY_LAUNCH_AHEAD=1 on the JetSpec++ pair')
+    if environ.get('JETSPEC_VERIFY_ROUND_LEAN') == '1' and (
+            not jetspec or environ.get('JETSPEC_VERIFY_LAUNCH_AHEAD') != '1'):
+        problems.append('JETSPEC_VERIFY_ROUND_LEAN=1 requires JETSPEC_VERIFY_LAUNCH_AHEAD=1 on the JetSpec++ pair')
+    if environ.get('JETSPEC_PAIR_CANDIDATE_DEVICE') == '1' and (
+            not jetspec or environ.get('JETSPEC_VERIFY_LAUNCH_AHEAD') != '1'
+            or environ.get('SSD_RANK_DEVICE_MAP') != '0,1'):
+        problems.append('JETSPEC_PAIR_CANDIDATE_DEVICE=1 requires the JetSpec++ launch-ahead pair '
+                        'with SSD_RANK_DEVICE_MAP=0,1')
+    if environ.get('JETSPEC_PAIR_REFRESH_WHILE_WAITING') == '1' and (
+            environ.get('JETSPEC_PAIR_CANDIDATE_DEVICE') != '1'
+            or environ.get('JETSPEC_CHAIN_MISS_FINISH_LATE') != '1'):
+        problems.append('JETSPEC_PAIR_REFRESH_WHILE_WAITING=1 requires '
+                        'JETSPEC_PAIR_CANDIDATE_DEVICE=1 and JETSPEC_CHAIN_MISS_FINISH_LATE=1')
     try:
         assert_uncut(environ)
     except ValueError as error:
