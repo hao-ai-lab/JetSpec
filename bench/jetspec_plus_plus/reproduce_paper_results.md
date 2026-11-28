@@ -1,9 +1,11 @@
 # Reproduce Table 3
 
-This guide runs the Table 3 protocol on a GB200 pair with public checkpoints. The default arms are AR, stock DSpark and JetSpec++. JetSpec++ uses the current public fast
-engine with J1-R1 (8B) or J3-R3 (27B), and a four-row floor. The README table records the
-paper's measurements; release checkpoints and the current engine can give different numbers.
-The DSpark recipes, prompt populations and analysis are the paper's.
+This guide runs the Table 3 protocol on a GB200 pair with public checkpoints. The default arms are AR, DSpark and JetSpec++. JetSpec++ runs J1-R1 (8B) or
+J3-R3 (27B) with a four-row floor. DSpark enables optimized draft kernels
+for 8B. The 27B arm replays its sealed recipe with those options off.
+The README table records the paper's measurements. Release checkpoints and
+the current engine can give different numbers. The prompt populations and
+analysis are the paper's.
 
 ## Run
 

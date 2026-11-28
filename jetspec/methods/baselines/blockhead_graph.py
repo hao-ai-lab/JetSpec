@@ -48,6 +48,32 @@ def _repeat_kv(value: torch.Tensor, groups: int) -> torch.Tensor:
     return value.repeat_interleave(groups, dim=1)
 
 
+def markov_reference(markov, logits: torch.Tensor, anchor: torch.Tensor,
+                     corrected_out: torch.Tensor, tokens_out: torch.Tensor) -> None:
+    """The stock order-1 Markov walk: a gather, a GEMV, an add and an argmax per position."""
+    prev = anchor
+    corrected = []
+    tokens = []
+    for position in range(logits.shape[1]):
+        step = logits[:, position, :]
+        step = step + markov.markov_w2(markov.markov_w1(prev.long()))
+        corrected.append(step.unsqueeze(1))
+        prev = step.argmax(dim=-1)
+        tokens.append(prev.unsqueeze(1))
+    corrected_out.copy_(torch.cat(corrected, dim=1))
+    tokens_out.copy_(torch.cat(tokens, dim=1))
+
+
+def same_bits(left: torch.Tensor, right: torch.Tensor) -> bool:
+    """Bitwise equality; torch.equal also accepts -0 for +0."""
+    if left.dtype != right.dtype or left.shape != right.shape:
+        return False
+    if left.is_floating_point():
+        view = {2: torch.int16, 4: torch.int32}[left.element_size()]
+        return torch.equal(left.view(view), right.view(view))
+    return torch.equal(left, right)
+
+
 class StaticBlockheadGraph:
     """One fixed extension, query, and Markov graph over a static K/V cache."""
 
@@ -86,6 +112,17 @@ class StaticBlockheadGraph:
         self.glue_lean = not _force_stock and kernel_enabled('blockhead_glue_lean', '1')
         self.qkv_fused = not _force_stock and kernel_enabled('blockhead_qkv_fused', '1')
         self.lmhead_kn = not _force_stock and kernel_enabled('blockhead_lmhead_kn', '1')
+        self.markov_fused = not _force_stock and kernel_enabled('blockhead_markov_fused', '1')
+        if self.markov_fused:
+            markov = self.head.markov_head
+            if markov is None or getattr(markov, "markov_head_type", None) != "vanilla":
+                raise ValueError("BLOCKHEAD MARKOV FUSED requires the fixed order-1 Markov head")
+            if markov.markov_w2.bias is not None:
+                raise ValueError("BLOCKHEAD MARKOV FUSED requires a bias-free Markov W2")
+            from jetspec.engines.jetspec_plus_plus.kernels.markov_step import MarkovStep
+            self._markov_fused = MarkovStep(
+                markov.markov_w1.weight.detach(), markov.markov_w2.weight.detach(),
+                block_size=self.block_size, logits_dtype=self.target.lm_head.weight.dtype)
         if self.glue_lean:
             import jetspec.engines.jetspec_plus_plus.kernels.fused_decoder as c1_fused
             from jetspec.engines.jetspec_plus_plus.draft.rows import kv_rotary_into_cache
@@ -187,7 +224,7 @@ class StaticBlockheadGraph:
                 "p90_ms": times[int(replays * .9) - 1],
                 "kernels": self._bench_kernel_count,
                 "flags": {name: bool(getattr(self, name)) for name in
-                          ("attn_len", "glue_lean", "qkv_fused", "lmhead_kn")},
+                          ("attn_len", "glue_lean", "qkv_fused", "lmhead_kn", "markov_fused")},
             }, sort_keys=True), flush=True)
 
     def _allocate(self) -> None:
@@ -434,6 +471,14 @@ class StaticBlockheadGraph:
             self._query_logits.copy_(self.target.lm_head(hidden.to(self.target.lm_head.weight.dtype)))
 
     def _markov_step(self) -> None:
+        if self.markov_fused:
+            # One launch per position; bitwise equal to the stock walk (_self_check_markov).
+            self._markov_fused(self._markov_logits, self._markov_anchor,
+                               self._markov_corrected, self._markov_tokens)
+            return
+        self._markov_stock_step()
+
+    def _markov_stock_step(self) -> None:
         markov = self.head.markov_head
         if markov is None:
             self._markov_corrected.copy_(self._markov_logits)
@@ -441,17 +486,8 @@ class StaticBlockheadGraph:
             return
         if getattr(markov, "markov_head_type", None) != "vanilla":
             raise ValueError("BLOCKHEAD GRAPH requires the fixed order-1 Markov head")
-        prev = self._markov_anchor
-        corrected = []
-        tokens = []
-        for position in range(self.block_size):
-            step = self._markov_logits[:, position, :]
-            step = step + markov.markov_w2(markov.markov_w1(prev.long()))
-            corrected.append(step.unsqueeze(1))
-            prev = step.argmax(dim=-1)
-            tokens.append(prev.unsqueeze(1))
-        self._markov_corrected.copy_(torch.cat(corrected, dim=1))
-        self._markov_tokens.copy_(torch.cat(tokens, dim=1))
+        markov_reference(markov, self._markov_logits, self._markov_anchor,
+                         self._markov_corrected, self._markov_tokens)
 
     @torch.inference_mode()
     def _capture(self, name: str, step) -> None:
@@ -547,7 +583,7 @@ class StaticBlockheadGraph:
         if not torch.equal(expected[1], self._query_logits):
             raise RuntimeError("BLOCKHEAD GRAPH query byte parity failed tensor=logits")
 
-    def _self_check_markov(self) -> None:
+    def _self_check_markov(self) -> list[str]:
         self._markov_logits.copy_(self._query_logits)
         self._markov_anchor.fill_(17)
         self._markov_step()
@@ -557,12 +593,41 @@ class StaticBlockheadGraph:
             raise RuntimeError("BLOCKHEAD GRAPH Markov byte parity failed tensor=tokens")
         if not torch.equal(expected[1], self._markov_corrected):
             raise RuntimeError("BLOCKHEAD GRAPH Markov byte parity failed tensor=logits")
+        return self._self_check_markov_fused() if self.markov_fused else []
+
+    def _self_check_markov_fused(self) -> list[str]:
+        """Replay the fused Markov graph against the stock walk, bit for bit, on five inputs."""
+        logits = self._markov_logits
+        query = logits.clone()
+        # Far above the Markov bias, every corrected logit rounds back to one level, so the
+        # argmax is a tie that the lowest index must win.
+        level = 2.0 ** (20 if logits.dtype == torch.bfloat16 else 40)
+        above = level * (1 + 2.0 ** (-7 if logits.dtype == torch.bfloat16 else -23))
+        ties = torch.full_like(logits, level)
+        split = ties.clone()
+        split[..., self.vocab_size // 2 + 3] = above
+        split[..., self.vocab_size - 1] = above
+        generator = torch.Generator(device=self.device).manual_seed(0)
+        noise = (torch.randn(logits.shape, device=self.device, generator=generator) * 4).to(logits.dtype)
+        cases = {"query": (query, 17), "query_last_row": (query, self.vocab_size - 1),
+                 "tie_all": (ties, 17), "tie_split": (split, 0), "noise": (noise, 151)}
+        for name, (values, anchor) in cases.items():
+            logits.copy_(values)
+            self._markov_anchor.fill_(anchor)
+            self._markov_stock_step()
+            expected = (self._markov_tokens.clone(), self._markov_corrected.clone())
+            self._graphs["markov"].replay()
+            if not same_bits(expected[0], self._markov_tokens):
+                raise RuntimeError(f"BLOCKHEAD MARKOV FUSED parity failed case={name} tensor=tokens")
+            if not same_bits(expected[1], self._markov_corrected):
+                raise RuntimeError(f"BLOCKHEAD MARKOV FUSED parity failed case={name} tensor=logits")
+        return list(cases)
 
     @torch.inference_mode()
     def _self_check_all(self) -> None:
         lengths = self._self_check_extension()
         self._self_check_query()
-        self._self_check_markov()
+        fused_cases = self._self_check_markov()
         torch.cuda.synchronize(self.device)
         self.self_check = {
             "extension_lengths": lengths,
@@ -570,10 +635,13 @@ class StaticBlockheadGraph:
             "query_bitwise": True,
             "markov_bitwise": True,
         }
+        if self.markov_fused:
+            self.self_check["markov_fused_cases"] = fused_cases
         print(
             "W277_BLOCKHEAD_SELF_CHECK "
             f"block={self.block_size} extension_lengths={lengths} "
-            "query=bitwise markov=bitwise",
+            "query=bitwise markov=bitwise"
+            + (f" markov_fused=bitwise cases={','.join(fused_cases)}" if self.markov_fused else ""),
             flush=True,
         )
 

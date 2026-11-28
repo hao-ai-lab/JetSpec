@@ -224,6 +224,7 @@ _HISTORICAL_FIELDS = {
         _field('engine_settings', 'blockhead_glue_lean'),
         _field('engine_settings', 'blockhead_graph'),
         _field('engine_settings', 'blockhead_lmhead_kn'),
+        _field('engine_settings', 'blockhead_markov_fused'),
         _field('engine_settings', 'blockhead_qkv_fused'),
         _field('engine_settings', 'blockhead_tf32'),
         _field('engine_settings', 'c1_append'),

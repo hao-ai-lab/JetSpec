@@ -7,6 +7,7 @@ import sys
 
 from bench.jetspec_plus_plus.dataloader import PINNED_PROMPTS, PROMPTS
 from jetspec.engines.jetspec_plus_plus.launch import entry, runner
+from jetspec.engines.jetspec_plus_plus.runtime.launch_env import ENV_FIELDS
 from bench.jetspec_plus_plus.analysis.eos_stop import stop_lengths
 
 ROOT = Path(__file__).resolve().parents[3] / 'jetspec/engines/jetspec_plus_plus'
@@ -25,8 +26,10 @@ ARMS = {
     '27b': {'AR': ('ar', 'ar-hybrid27b-graphed', 'one_gpu'),
             'DS': ('blockhead', 'blockhead27b-800k-e6-graphed-sm100', 'one_gpu'),
             'JetSpec++': ('jetspecpp', None, 'pair')}}
-STOCK_DS_KNOBS = ('JETSPEC_BLOCKHEAD_ATTN_LEN', 'JETSPEC_BLOCKHEAD_GLUE_LEAN',
-                  'JETSPEC_BLOCKHEAD_QKV_FUSED', 'JETSPEC_BLOCKHEAD_LMHEAD_KN')
+# DSpark runs its optimized draft kernels.
+DS_DRAFT_KERNELS = dict(JETSPEC_BLOCKHEAD_ATTN_LEN='1', JETSPEC_BLOCKHEAD_GLUE_LEAN='1',
+                        JETSPEC_BLOCKHEAD_QKV_FUSED='1', JETSPEC_BLOCKHEAD_LMHEAD_KN='1',
+                        JETSPEC_BLOCKHEAD_MARKOV_FUSED='1')
 
 
 def read_record(job, output, cache_root):
@@ -46,6 +49,9 @@ def read_record(job, output, cache_root):
         # A sealed baseline replays its named recipe, so the engine never looks for
         # composed metadata, which baseline families do not have.
         overrides.append('engine.recipe=' + json.dumps(recipe))
+    draft_kernels = DS_DRAFT_KERNELS if job['model'] == '8b' and method == 'blockhead' else {}
+    overrides += ['engine.' + ENV_FIELDS['engine'][name] + '=' + json.dumps(value)
+                  for name, value in draft_kernels.items()]
     overrides += ['hardware.placement=' + json.dumps(placement),
                   'hardware.devices=' + json.dumps(list(range(2 if placement == 'pair' else 1))),
                   'hardware.cpu_pin=' + json.dumps('auto' if method == 'jetspecpp' else 'off'),
@@ -62,8 +68,9 @@ def read_record(job, output, cache_root):
                                 cache_root=str(cache_root), wire_records='off')
     if method != 'jetspecpp':
         # Baselines replay their recorded environments, including thread caps.
-        record['recipe']['environment'] = dict(row['environment'])
-        record['environment'] = dict(row['environment'])
+        environment = {**row['environment'], **draft_kernels}
+        record['recipe']['environment'] = environment
+        record['environment'] = dict(environment)
     return record
 
 
@@ -245,7 +252,6 @@ def validate_read(output, log, job, prompts, original, record):
                    output=str(output), output_sha256=sha256(output),
                    campaign_sha256=sha256(Path(str(output) + '.campaign.json')))
     if job['arm'] == 'DS':
-        assert all(env.get(k, '0') == '0' for k in STOCK_DS_KNOBS), 'STOCK_DS_ENHANCED'
         if job['model'] == '27b':
             assert env['SSD_VERIFY_DEVICE'] == '1' and env['SSD_ATTENTION_BACKEND'] == 'flashinfer'
     if recipe['method'] == 'jetspecpp':
