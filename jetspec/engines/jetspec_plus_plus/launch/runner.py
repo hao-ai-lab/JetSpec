@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import os
@@ -31,7 +32,7 @@ if str(METHOD_ROOT) not in sys.path:
     sys.path.insert(0, str(METHOD_ROOT))
 
 from jetspec.engines.jetspec_plus_plus.launch.records import read_fields
-from jetspec.engines.jetspec_plus_plus.runtime.launch_env import environment_name
+from jetspec.engines.jetspec_plus_plus.runtime.launch_env import ENV_FIELDS, environment_name, serving_environment
 
 
 class _RxProvenanceSubprocess:
@@ -2005,23 +2006,54 @@ def apply_verify_lean_override(environment, choice, stage_early=None):
         environment[environment_name('engine', 'engine_settings.verify_stage_early')] = "1" if stage_early == "on" else "0"
 
 
-def apply_knob_overrides(environment, knobs):
+def apply_knob_overrides(environment, knobs, *, resolved_config=None):
     """--knob NAME=VALUE sets one registered knob for this read (repeatable; applied after the named
-    overrides). The name must be registered in jetspec.engines.jetspec_plus_plus/serving/draft_env.py; the child validates the requirements."""
+    overrides). The name must be registered in jetspec.engines.jetspec_plus_plus/serving/draft_env.py; the child validates the requirements.
+
+    Apply registered knobs that agree with any config value already resolved for them.
+    """
     if not knobs:
         return
     from jetspec.engines.jetspec_plus_plus.runtime.env import legacy_registry as _legacy_registry
     REGISTRY = _legacy_registry()
     from jetspec.engines.jetspec_plus_plus.runtime.kernel_profiles import RETIRED_SELECTORS, refuse_retired
     retired = {'JETSPEC_' + name.upper() for name in RETIRED_SELECTORS}
+    resolved_values = serving_environment(resolved_config) if resolved_config is not None else {}
+    config_keys = {name: f'{category}.{field}' for category, fields in ENV_FIELDS.items()
+                   for name, field in fields.items()}
     for item in knobs:
         name, sep, value = item.partition("=")
         if not sep or not name or value == "":
             raise ValueError(f"--knob expects NAME=VALUE, got {item!r}")
         refuse_retired({name: value})
-        if name not in REGISTRY and name not in retired:
+        knob = REGISTRY.get(name)
+        if knob is None and name not in retired:
             raise ValueError(f"--knob {name} is not a registered knob (jetspec.engines.jetspec_plus_plus/runtime/env.py)")
+        if knob is not None and knob.allowed is not None and value not in knob.allowed:
+            raise SystemExit(f"--knob {name}={value!r} is outside its allowed set {list(knob.allowed)}")
+        expected = resolved_values.get(name)
+        if name in config_keys and expected is not None and value != str(expected):
+            try:
+                agrees = Decimal(value) == Decimal(str(expected))
+            except InvalidOperation:
+                agrees = False
+            if not agrees:
+                raise SystemExit(f"--knob {name}={value!r} disagrees with resolved config "
+                                 f"{config_keys[name]}={expected!r}")
         environment[name] = value
+
+
+def validate_verify_stage_device(environment, args, method, *, hybrid_target):
+    if environment.get('JETSPEC_VERIFY_STAGE_DEVICE') != '1':
+        return
+    routes = {'blockhead': 'SSD_VERIFY_DEVICE', 'jetspecpp': 'JETSPEC_VERIFY_DEVICE'}
+    if (hybrid_target or args.regime != 'graphed' or args.batch != 1
+            or environment.get(routes.get(method)) != '1'
+            or any(environment.get(key) == '1' for key in ('JETSPEC_VERIFY_STAGE_HOST',
+                                                           'JETSPEC_VERIFY_STAGE_EARLY',
+                                                           'JETSPEC_VERIFY_REFERENCE'))):
+        raise ValueError('JETSPEC_VERIFY_STAGE_DEVICE=1 requires dense graphed N=1 device verify '
+                         'without host or early staging')
 
 
 def apply_chain_tail_trace_override(environment, enabled):
@@ -3062,6 +3094,10 @@ def _main(args, *, resident=None):
         return _main_sync(args)
     if method not in ("jetspecpp", "ar", "blockhead", "dflash", "ssd", "spec_sync", "eagle3"):
         raise ValueError(f"method {args.method!r} is reserved but not implemented")
+    knob_environment = {}
+    config_read = getattr(args, 'config_read', None)
+    apply_knob_overrides(knob_environment, getattr(args, "knob", None),
+                         resolved_config=config_read['config'] if config_read is not None else None)
     recipe, policy_record = apply_policy_overrides(
         (args.resolved_recipe if hasattr(args, "resolved_recipe") else
          load_recipe(ROOT, args.method, args.regime, args.recipe)), args)
@@ -3175,7 +3211,7 @@ def _main(args, *, resident=None):
         apply_verify_lean_override(environment, getattr(args, "verify_lean", None),
                                    getattr(args, "verify_lean_stage_early", None))
         apply_chain_tail_trace_override(environment, getattr(args, "chain_tail_trace", False))
-        apply_knob_overrides(environment, getattr(args, "knob", None))
+        environment.update(knob_environment)
         if environment.get(environment_name("engine", "engine_settings.eval_mode"), "off") != "off":
             from jetspec.engines.jetspec_plus_plus.runtime.eval_determinism import WORKSPACE
             environment["CUBLAS_WORKSPACE_CONFIG"] = WORKSPACE
@@ -3212,6 +3248,7 @@ def _main(args, *, resident=None):
             paths["blockhead"], forced=forced_max_model_len(recipe, args))
         apply_cache_capacity(environment, method, max_model_len)
         hybrid_target = json.loads((paths["target"] / "config.json").read_text()).get("model_type") == "qwen3_5"
+        validate_verify_stage_device(environment, args, method, hybrid_target=hybrid_target)
         generic = (paths["target"] if hybrid_target and method in ("ar", "blockhead")
                    else paths["draft"] if method in ("ssd", "spec_sync", "eagle3")
                    else _generic_draft_path(hf_cache))

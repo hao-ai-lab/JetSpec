@@ -493,6 +493,7 @@
       "JETSPEC_VERIFY_STAGE_BLOB": "engine_settings.verify_stage_blob",
       "JETSPEC_VERIFY_STAGE_BLOB_FAST": "engine_settings.verify_stage_blob_fast",
       "JETSPEC_VERIFY_STAGE_BLOB_FAST_CHECK": "engine_settings.verify_stage_blob_fast_check",
+      "JETSPEC_VERIFY_STAGE_DEVICE": "engine_settings.verify_stage_device",
       "JETSPEC_VERIFY_STAGE_EARLY": "engine_settings.verify_stage_early",
       "JETSPEC_VERIFY_STAGE_HOST": "engine_settings.verify_stage_host",
       "JETSPEC_VERIFY_SYNC_AUDIT": "engine_settings.jetspec_verify_sync_audit",
@@ -2893,6 +2894,17 @@
         ],
         "reader": "serve",
         "note": ""
+      },
+      "JETSPEC_VERIFY_STAGE_DEVICE": {
+        "name": "JETSPEC_VERIFY_STAGE_DEVICE",
+        "kind": "flag",
+        "default": "0",
+        "allowed": [
+          "0",
+          "1"
+        ],
+        "reader": "serve",
+        "note": "fuse device input staging for dense N=1 verify"
       },
       "JETSPEC_VERIFY_INPUT_DIRECT": {
         "name": "JETSPEC_VERIFY_INPUT_DIRECT",
@@ -8704,6 +8716,7 @@
           "1"
         ],
         "why": "host staging applies to the N=1 device-verify round",
+        "device": true,
         "always": false
       },
       {
@@ -8716,6 +8729,7 @@
           "1"
         ],
         "why": "early planning applies to the N=1 device-verify round",
+        "device": true,
         "always": false
       },
       {
@@ -8728,6 +8742,7 @@
           "1"
         ],
         "why": "plan reuse applies to the N=1 device-verify graph",
+        "device": true,
         "always": false
       },
       {
@@ -8740,6 +8755,7 @@
           "1"
         ],
         "why": "reuse comparison requires plan reuse",
+        "device": true,
         "always": false
       },
       {
@@ -8752,6 +8768,7 @@
           "1"
         ],
         "why": "lean plan writes require guarded N=1 plan reuse",
+        "device": true,
         "always": false
       },
       {
@@ -8764,6 +8781,7 @@
           "1"
         ],
         "why": "the aliased KV length is carried by the staging blob",
+        "device": true,
         "always": false
       },
       {
@@ -8776,6 +8794,7 @@
           "1"
         ],
         "why": "blob staging applies to the N=1 device-verify graph",
+        "device": true,
         "always": false
       },
       {
@@ -8788,6 +8807,7 @@
           "1"
         ],
         "why": "blob staging uses pinned host staging",
+        "device": true,
         "always": false
       },
       {
@@ -8800,6 +8820,7 @@
           "1"
         ],
         "why": "fast blob staging uses the N=1 staging blob",
+        "device": true,
         "always": false
       },
       {
@@ -8812,6 +8833,7 @@
           "1"
         ],
         "why": "fast blob comparison requires fast blob staging",
+        "device": true,
         "always": false
       },
       {
@@ -8824,6 +8846,7 @@
           "1"
         ],
         "why": "direct proposal input applies to the N=1 device-verify graph",
+        "device": true,
         "always": false
       },
       {
@@ -8836,6 +8859,7 @@
           "1"
         ],
         "why": "cached proposal input requires direct graph input",
+        "device": true,
         "always": false
       },
       {

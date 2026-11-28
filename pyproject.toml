@@ -21,8 +21,9 @@ jetspec-plus-plus = ["safetensors", "huggingface_hub"]
 jetspec-plus-plus-engine = [
     "torch==2.8.0+cu128", "triton==3.4.0", "transformers==4.57.1",
     "xxhash==3.5.0", "numpy==2.3.3", "safetensors==0.6.2", "tqdm==4.67.1",
-    "flashinfer-python==0.5.2", "sgl-kernel==0.3.17.post1",
-    "nvidia-cutlass-dsl==4.2.1", "wandb==0.22.0", "hf_transfer==0.1.9",
+    "flashinfer-python==0.6.18", "sgl-kernel==0.3.17.post1",
+    "nvidia-cutlass-dsl==4.8.0", "wandb==0.22.0", "hf_transfer==0.1.9",
+    "flash-linear-attention==0.5.2", "fla-core==0.5.2", "einops==0.8.2",
     "tiktoken==0.12.0", "datasets==4.6.1", "huggingface_hub==0.36.2",
     "ninja", "packaging",
 ]

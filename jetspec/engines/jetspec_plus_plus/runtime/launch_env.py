@@ -17,6 +17,12 @@ ENV_FIELDS['engine'].update({'JETSPEC_' + name.upper(): 'engine_settings.' + nam
 _ATOMIC = ('artifacts', 'thresholds', 'decoder_slice', 'target_release.slice', 'prompt_files',
            'model_execution', 'method_execution',
            'optimization.stage_settings')
+# For 8B, every serving family uses the model's qualified target forward.
+# The 27B Table 3 arms replay the upstream sealed recipes.
+TARGET_FORWARD = ('attention_backend', 'hybrid_fast_snapshot', 'hybrid_fused_norm',
+                  'hybrid_verify_flashinfer', 'hybrid_verify_triton')
+# The baseline families that serve the same target as JetSpec++, as config family names.
+TARGET_FORWARD_FAMILIES = ('ar', 'dspark')
 
 
 def release_recipe(resolved):
@@ -55,6 +61,11 @@ def execution_settings(resolved):
     legacy = (not engine.get('cutoffs', True)
               or engine.get('profile', 'current') != 'current' or bundle
               or resolved['method']['family'] != 'jetspecpp')
+    # A current fast baseline keeps its legacy draft and method layers, but takes the target
+    # forward settings from the target model, as JetSpec++ does. Explicit leaves still win.
+    target_forward = (legacy and resolved['method']['family'] in TARGET_FORWARD_FAMILIES
+                      and engine['kind'] == 'fast' and engine.get('cutoffs', True)
+                      and engine.get('profile', 'current') == 'current')
     result = dict(METHOD_EXECUTION_DEFAULTS)
     for category, field in _BINDINGS['execution_layers'].items():
         layer = resolved[category].get(field, {})
@@ -65,6 +76,10 @@ def execution_settings(resolved):
                 and resolved['method']['family'] == 'jetspecpp'):
             architecture = 'sm80' if resolved['hardware']['gpu'] == 'a100' else 'sm100'
             result.update(layer.get(architecture, {}))
+        if target_forward and category == 'model':
+            architecture = 'sm80' if resolved['hardware']['gpu'] == 'a100' else 'sm100'
+            forward = {**layer.get('defaults', {}), **layer.get(architecture, {})}
+            result.update({name: forward[name] for name in TARGET_FORWARD if name in forward})
     result.update(explicit)
     capabilities = resolved['model'].get('model_execution', {}).get('capabilities', {})
     if not legacy and capabilities.get('stateful') and result.get('c1_append_fold') == '1':

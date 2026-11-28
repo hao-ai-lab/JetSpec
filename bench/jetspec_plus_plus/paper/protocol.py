@@ -6,8 +6,10 @@ import re
 import sys
 
 from bench.jetspec_plus_plus.dataloader import PINNED_PROMPTS, PROMPTS
+from jetspec.engines.jetspec_plus_plus.draft.method.config import canonical_json, config_hash, load
 from jetspec.engines.jetspec_plus_plus.launch import entry, runner
-from jetspec.engines.jetspec_plus_plus.runtime.launch_env import ENV_FIELDS
+from jetspec.engines.jetspec_plus_plus.runtime.env import _effective
+from jetspec.engines.jetspec_plus_plus.runtime.launch_env import ENV_FIELDS, TARGET_FORWARD, environment_name
 from bench.jetspec_plus_plus.analysis.eos_stop import stop_lengths
 
 ROOT = Path(__file__).resolve().parents[3] / 'jetspec/engines/jetspec_plus_plus'
@@ -26,21 +28,117 @@ ARMS = {
     '27b': {'AR': ('ar', 'ar-hybrid27b-graphed', 'one_gpu'),
             'DS': ('blockhead', 'blockhead27b-800k-e6-graphed-sm100', 'one_gpu'),
             'JetSpec++': ('jetspecpp', None, 'pair')}}
+# Table 3 tuning by model and arm. The hybrid arms replay the upstream presets.
+TUNING = {
+    '8b': {
+        'AR': ('target_forward', 'cuda_arch'),
+        'DS': ('target_forward', 'cuda_arch', 'ds_draft', 'staging', 'taps', 'verify_cuts'),
+        'JetSpec++': ('cuda_arch', 'reference', 'staging', 'taps', 'verify_cuts'),
+    },
+    '27b': {
+        'AR': ('hybrid_flashinfer',),
+        'DS': ('hybrid_flashinfer',),
+        'JetSpec++': ('j3r3',),
+    },
+}
+EOS_IDS = {'8b': {151643, 151645}, '27b': {248044, 248046}}
+# The speculative arms share the N=1 device verifier.
+VERIFY_STAGING_OFF = dict.fromkeys((
+    'JETSPEC_VERIFY_STAGE_HOST', 'JETSPEC_VERIFY_STAGE_BLOB', 'JETSPEC_VERIFY_STAGE_BLOB_FAST',
+    'JETSPEC_VERIFY_STAGE_EARLY', 'JETSPEC_VERIFY_INPUT_DIRECT', 'JETSPEC_VERIFY_PLAN_REUSE',
+    'JETSPEC_VERIFY_PLAN_LEAN'), '0')
+REFERENCE_STAGING = dict(VERIFY_STAGING_OFF, JETSPEC_VERIFY_STAGE_DEVICE='1')
+HOST_VERIFY_STAGING = dict(JETSPEC_VERIFY_STAGE_DEVICE='0', JETSPEC_VERIFY_STAGE_HOST='1',
+                           JETSPEC_VERIFY_STAGE_BLOB='1', JETSPEC_VERIFY_STAGE_BLOB_FAST='0',
+                           JETSPEC_VERIFY_STAGE_EARLY='1',
+                           JETSPEC_VERIFY_PLAN_REUSE='1', JETSPEC_VERIFY_PLAN_LEAN='1')
+# The dense speculative arms use the target model's FlashInfer forward.
+REFERENCE_VERIFY = {'8b': dict(REFERENCE_STAGING, SSD_ATTENTION_BACKEND='flashinfer')}
+# Each speculative arm verifies on its own N=1 device path.
+VERIFY_DEVICE = {'DS': 'SSD_VERIFY_DEVICE', 'JetSpec++': 'JETSPEC_VERIFY_DEVICE'}
+# The 8B cuts share the target forward. The embedding gather requires TP=1.
+VERIFY_CUT_ARMS = tuple(arm for arm, groups in TUNING['8b'].items() if 'verify_cuts' in groups)
+VERIFY_CUTS = {'embedgather': 'JETSPEC_VERIFY_CUT_EMBEDGATHER',
+               'glue8b': 'JETSPEC_VERIFY_CUT_GLUE8B'}
+JETSPEC_DEFAULT_HARDWARE = 'gb200-pair'
 # DSpark runs its optimized draft kernels.
 DS_DRAFT_KERNELS = dict(JETSPEC_BLOCKHEAD_ATTN_LEN='1', JETSPEC_BLOCKHEAD_GLUE_LEAN='1',
                         JETSPEC_BLOCKHEAD_QKV_FUSED='1', JETSPEC_BLOCKHEAD_LMHEAD_KN='1',
                         JETSPEC_BLOCKHEAD_MARKOV_FUSED='1')
 
 
-def read_record(job, output, cache_root):
-    """Resolve public fast compositions for the method, sealed recipes for baselines."""
+def tuning(job):
+    return TUNING[job['model']][job['arm']]
+
+
+def baseline_settings(job):
+    """The engine settings a tuned baseline adds to its sealed recipe."""
+    groups = tuning(job)
+    if 'ds_draft' not in groups:
+        return {}
+    return {VERIFY_DEVICE[job['arm']]: '1', **DS_DRAFT_KERNELS, **REFERENCE_STAGING,
+            'JETSPEC_VERIFY_PLAN_REUSE': '1'}
+
+
+def verify_staging_overrides(job, cuda_arch):
+    """Use host staging for 8B speculative arms on A100."""
+    if cuda_arch == '8.0' and 'staging' in tuning(job):
+        return dict(HOST_VERIFY_STAGING, JETSPEC_VERIFY_INPUT_DIRECT='1')
+    return {}
+
+
+def completed_taps_settings(job):
+    # The 8B speculative arms use taps for drafting. Table 3 does not dump them.
+    if 'taps' in tuning(job):
+        return {'JETSPEC_COMPLETED_TAPS_DUMP_ONLY': '1'}
+    return {}
+
+
+def setting_field(name):
+    """The engine_settings leaf that an engine environment name binds."""
+    return ENV_FIELDS['engine'][name].split('.', 1)[1]
+
+
+def validate_verify_cut_selection(model, arms, cuts):
+    if cuts and model != '8b':
+        raise ValueError('verify cuts require 8B')
+    if 'embedgather' in cuts and any(ARMS[model][arm][2] == 'tp2' for arm in arms):
+        raise ValueError('--verify-cut embedgather requires TP=1')
+
+
+def verify_cut_settings(job):
+    """Return the shared target-forward cuts for this read."""
+    cuts = job.get('verify_cuts', ())
+    groups = tuning(job)
+    validate_verify_cut_selection(job['model'], (job['arm'],), cuts)
+    if cuts and 'verify_cuts' not in groups:
+        raise ValueError('shared verify cuts require an 8B speculative arm')
+    return {VERIFY_CUTS[cut]: '1' for cut in cuts}
+
+
+def hardware_cuda_arch(hardware):
+    profile = load(ROOT / 'config', 'hardware', hardware)
+    cuda_arch = profile.get('hardware_settings', {}).get('cuda_arch')
+    if cuda_arch is None:
+        gpu = profile.get('gpu')
+        cuda_arch = {'a100': '8.0', 'b200': '10.0', 'gb200': '10.0'}.get(gpu)
+        if cuda_arch is None:
+            raise ValueError(f'hardware profile {hardware!r} has no CUDA architecture for GPU {gpu!r}')
+    return cuda_arch
+
+
+def read_record(job, output, cache_root, *, cpu_pin='auto', hardware=None):
+    """Resolve the JetSpec++ composition or a sealed baseline recipe."""
     method, recipe, placement = ARMS[job['model']][job['arm']]
+    groups = tuning(job)
+    cut_settings = verify_cut_settings(job)
     if method == 'jetspecpp':
         names = dict(method='jetspecpp-j1r1-b16-floor4',
-                     model='qwen3-8b-release' if job['model'] == '8b' else 'qwen3.8-27b-p2-cal28',
-                     engine='fast-sm100', hardware='gb200-pair', benchmark='gsm8k-128')
+                     model='qwen3.8-27b-p2-cal28' if 'j3r3' in groups else 'qwen3-8b-release',
+                     engine='reference' if 'reference' in groups else 'fast-sm100',
+                     hardware=JETSPEC_DEFAULT_HARDWARE, benchmark='gsm8k-128')
         launch, overrides = None, []
-        if job['model'] == '27b':
+        if 'j3r3' in groups:
             overrides += ['method.schedule.j=3', 'method.schedule.r=3']
     else:
         rows = json.loads((ROOT / 'launch/recipe-index.json').read_text())['rows']
@@ -49,12 +147,23 @@ def read_record(job, output, cache_root):
         # A sealed baseline replays its named recipe, so the engine never looks for
         # composed metadata, which baseline families do not have.
         overrides.append('engine.recipe=' + json.dumps(recipe))
-    draft_kernels = DS_DRAFT_KERNELS if job['model'] == '8b' and method == 'blockhead' else {}
-    overrides += ['engine.' + ENV_FIELDS['engine'][name] + '=' + json.dumps(value)
-                  for name, value in draft_kernels.items()]
+        if 'hybrid_flashinfer' in groups:
+            # The sealed hybrid baselines predate the model-wide norm and snapshot defaults.
+            for field in ('hybrid_fused_norm', 'hybrid_fast_snapshot'):
+                value = row['environment'].get(environment_name('engine', 'engine_settings.' + field), '0')
+                overrides.append(f'engine.engine_settings.{field}={json.dumps(value)}')
+    cuda_arch = hardware_cuda_arch(hardware) if hardware is not None else None
+    engine_settings = {**baseline_settings(job), **cut_settings,
+                       **verify_staging_overrides(job, cuda_arch),
+                       **completed_taps_settings(job)}
+    overrides += [f'engine.engine_settings.{setting_field(name)}={json.dumps(value)}'
+                  for name, value in engine_settings.items()]
+    if hardware is not None:
+        names = dict(names, hardware=hardware)
+        overrides.append('hardware.hardware_settings.cuda_arch=' + json.dumps(cuda_arch))
     overrides += ['hardware.placement=' + json.dumps(placement),
                   'hardware.devices=' + json.dumps(list(range(2 if placement == 'pair' else 1))),
-                  'hardware.cpu_pin=' + json.dumps('auto' if method == 'jetspecpp' else 'off'),
+                  'hardware.cpu_pin=' + json.dumps(cpu_pin),
                   'benchmark.count=32', 'benchmark.cap=2048', 'benchmark.stop_at_eos=true',
                   'benchmark.temperature=0', 'benchmark.seed=0', 'benchmark.repeats=1']
     overrides += ['benchmark.dataset=' + json.dumps(job['dataset']),
@@ -68,9 +177,23 @@ def read_record(job, output, cache_root):
                                 cache_root=str(cache_root), wire_records='off')
     if method != 'jetspecpp':
         # Baselines replay their recorded environments, including thread caps.
-        environment = {**row['environment'], **draft_kernels}
+        resolved = record['environment']
+        environment = dict(row['environment'])
+        forward = (tuple(environment_name('engine', 'engine_settings.' + field) for field in TARGET_FORWARD)
+                   if 'target_forward' in groups else ())
+        environment.update({name: resolved[name] for name in [*forward, *engine_settings]
+                            if name in resolved})
         record['recipe']['environment'] = environment
         record['environment'] = dict(environment)
+    if cuda_arch is not None:
+        name = environment_name('hardware', 'hardware_settings.cuda_arch')
+        record['recipe']['cuda_arch'] = cuda_arch
+        for environment in (record['environment'], record['recipe']['environment']):
+            if 'cuda_arch' in groups:
+                environment[name] = cuda_arch
+            else:
+                # Keep the named hardware profile in metadata and replay the upstream environment.
+                environment.pop(name, None)
     return record
 
 
@@ -83,10 +206,11 @@ def build_argv(job, run, prompts, capacity, record, args):
             '--batch', '1', '--sequential-prompts', '--tokens', '2048', '--stop-at-eos', 'on',
             '--temperature', '0', '--seed', '0', '--repeats', '1',
             '--cache-root', str((args.output_dir / 'compiler-cache').resolve()),
-            '--wire-records', 'off',
-            '--cpu-pin', 'auto' if recipe['method'] == 'jetspecpp' else 'off',
+            '--wire-records', 'off', '--cpu-pin', record['config']['hardware']['cpu_pin'],
             '--max-model-len', str(capacity), '--child-wall-seconds', '2400',
             '--output-json', str(run / 'read.json'), '--knob', 'SSD_SHARED_GPU_KV_UTILIZATION=0.10']
+    if job['model'] == '8b':
+        argv += ['--knob', 'JETSPEC_ANATOMY_LITE=1']
     if args.host_values:
         argv += ['--host-values', str(args.host_values.resolve())]
     if args.artifacts_dir:
@@ -95,9 +219,29 @@ def build_argv(job, run, prompts, capacity, record, args):
         argv += ['--draft-deadline', 'on']
     if job['model'] == '27b':
         argv += ['--knob', 'JETSPEC_ANATOMY_LITE=1']
-        if job['arm'] in ('DS', 'AR'):
-            argv += ['--knob', 'JETSPEC_HYBRID_VERIFY_FLASHINFER=1']
+    if 'hybrid_flashinfer' in tuning(job):
+        argv += ['--knob', 'JETSPEC_HYBRID_VERIFY_FLASHINFER=1']
     return argv
+
+
+def launch_record(record):
+    """Resolve the sealed Table 3 recipe's staging setting for the live target."""
+    config = record['config']
+    engine = config['engine']
+    settings = engine.get('engine_settings', {})
+    field = 'verify_stage_device'
+    if config['model']['target']['family'] != 'hybrid' or settings.get(field) != '1':
+        return record
+    # The sealed plan preserves the reference preset. Stateful targets use the
+    # unfused staging path, so all launch records carry the effective value.
+    name = environment_name('engine', 'engine_settings.' + field)
+    engine = dict(engine, engine_settings={**settings, field: '0'})
+    config = dict(config, engine=engine)
+    recipe = record['recipe']
+    recipe = dict(recipe, environment={**recipe['environment'], name: '0'})
+    return dict(record, config=config, canonical_json=canonical_json(config),
+                config_sha256=config_hash(config), recipe=recipe,
+                environment={**record['environment'], name: '0'})
 
 
 def sha256(path):
@@ -212,7 +356,81 @@ def eos_region_events(outputs, metrics, text, tokens, eos, indices, capacity_tot
                 gate='EOS_REGION_2026-10-07')
 
 
-def validate_read(output, log, job, prompts, original, record):
+def validate_verify_cuts(job, env, settings):
+    """Every enabled verify cut must match the campaign selection and the resolved config."""
+    selected = verify_cut_settings(job)
+    selected_fields = {setting_field(name) for name in selected}
+    cuts = sorted({name for name, value in env.items()
+                   if name.startswith('JETSPEC_VERIFY_CUT_') and value != '0' and name not in selected}
+                  | {field for field, value in settings.items()
+                     if field.startswith('verify_cut_') and value not in (None, '0')
+                     and field not in selected_fields})
+    assert not cuts, ('VERIFY_CUT', cuts)
+    for name, value in selected.items():
+        field = setting_field(name)
+        assert env.get(name) == value == settings.get(field), (
+            'VERIFY_CUT', name, env.get(name), settings.get(field), value)
+
+
+class ReadSettingsMismatch(ValueError):
+    """A saved read belongs to a different Table 3 selection."""
+
+
+def validate_saved_plan(saved, requested):
+    for key in ('model', 'dataset', 'arm', 'offset', 'devices', 'hardware_profile'):
+        if saved.get(key) != requested.get(key):
+            raise ReadSettingsMismatch(f"saved plan {key}={saved.get(key)!r}, requested {requested.get(key)!r}")
+    if set(saved.get('verify_cuts', ())) != set(requested.get('verify_cuts', ())):
+        raise ReadSettingsMismatch('saved plan verify_cuts differ from the requested plan')
+    previous = saved['composition']
+    current = requested['composition']
+    for key, expected in current['config'].items():
+        if previous['config'].get(key) != expected:
+            raise ReadSettingsMismatch(f'saved plan config.{key} differs from the requested plan')
+    if (previous['config'] != current['config']
+            or previous['config_sha256'] != current['config_sha256']
+            or previous['recipe'] != current['recipe']
+            or saved['runtime_recipe'] != requested['runtime_recipe']):
+        raise ReadSettingsMismatch('saved plan composition or runtime recipe differs from the requested plan')
+
+
+def validate_read_settings(campaign, job, record, *, cuda_arch=None):
+    config = record['config']
+    if campaign.get('config') != config or campaign.get('config_sha256') != record['config_sha256']:
+        raise ReadSettingsMismatch('campaign config differs from the saved plan')
+    condition = campaign['resolved_condition']
+    cpu_pin = condition.get('cpu_pin', {}).get('mode')
+    expected_pin = config['hardware']['cpu_pin']
+    if cpu_pin != expected_pin:
+        raise ReadSettingsMismatch(f'campaign cpu_pin={cpu_pin!r}, plan selects {expected_pin!r}')
+    recipe = record['recipe']
+    env = condition['environment']
+    expected_arch = cuda_arch or recipe['cuda_arch']
+    if env.get('SSD_CUDA_ARCH') != expected_arch:
+        raise ReadSettingsMismatch(f"campaign SSD_CUDA_ARCH={env.get('SSD_CUDA_ARCH')!r}, "
+                                   f"plan selects {expected_arch!r}")
+    names = set(baseline_settings(job)) | completed_taps_settings(job).keys()
+    if job['arm'] == 'JetSpec++':
+        names.update(REFERENCE_STAGING)
+    if job['arm'] in VERIFY_DEVICE and 'staging' not in tuning(job):
+        names.update((*REFERENCE_STAGING, VERIFY_DEVICE[job['arm']], 'SSD_ATTENTION_BACKEND'))
+    for name in sorted(names):
+        expected = _effective(recipe['environment'], name)
+        actual = _effective(env, name)
+        if actual != expected:
+            raise ReadSettingsMismatch(f'campaign {name}={actual!r}, plan selects {expected!r}')
+    settings = config['engine'].get('engine_settings', {})
+    try:
+        validate_verify_cuts(job, env, settings)
+    except AssertionError as error:
+        raise ReadSettingsMismatch(str(error)) from error
+
+
+def validate_read(output, log, job, prompts, original, record, *, campaign=None, cuda_arch=None):
+    if campaign is None:
+        campaign = json.loads(Path(str(output) + '.campaign.json').read_text())
+    record = launch_record(record)
+    validate_read_settings(campaign, job, record, cuda_arch=cuda_arch)
     group = json.loads(prompts.read_text())
     indices = validate_group(group, original, job['offset'], 32)
     assert group['source_sha256'] == HASHES[job['model']][job['dataset']]
@@ -227,7 +445,6 @@ def validate_read(output, log, job, prompts, original, record):
     assert prompt_file.is_file(), 'RECORD_PROMPT_FILE'
     assert sha256(prompt_file) == HASHES[job['model']][job['dataset']], 'RECORD_PROMPT_FILE_SHA'
     raw = json.loads(output.read_text())
-    campaign = json.loads(Path(str(output) + '.campaign.json').read_text())
     condition = campaign['resolved_condition']
     recipe = record['recipe']
     for key, expected in dict(count=32, tokens=2048, temperature=0, seed=0,
@@ -236,7 +453,7 @@ def validate_read(output, log, job, prompts, original, record):
                               recipe=recipe['name'], regime='graphed',
                               placement=ARMS[job['model']][job['arm']][2]).items():
         assert condition[key] == expected, (key, condition[key], expected)
-    eos = {151643, 151645} if job['model'] == '8b' else {248044, 248046}
+    eos = EOS_IDS[job['model']]
     assert set(condition['eos_token_ids']) == eos, 'EOS_IDENTITY'
     env = condition['environment']
     assert env['SSD_SHARED_GPU_KV_UTILIZATION'] == '0.10'
@@ -251,16 +468,30 @@ def validate_read(output, log, job, prompts, original, record):
                    source_sha256=HASHES[job['model']][job['dataset']],
                    output=str(output), output_sha256=sha256(output),
                    campaign_sha256=sha256(Path(str(output) + '.campaign.json')))
-    if job['arm'] == 'DS':
-        if job['model'] == '27b':
-            assert env['SSD_VERIFY_DEVICE'] == '1' and env['SSD_ATTENTION_BACKEND'] == 'flashinfer'
+    groups = tuning(job)
+    if 'staging' in groups:
+        # The dense speculative arms launched the reference verify settings, in the
+        # environment that the ranks read and in the config that selects their kernels.
+        settings = record['config']['engine'].get('engine_settings', {})
+        expected = {**REFERENCE_VERIFY[job['model']], **completed_taps_settings(job)}
+        expected.update({name: recipe['environment'][name] for name in REFERENCE_STAGING})
+        for name, value in expected.items():
+            assert env.get(name) == value == settings.get(setting_field(name)), (
+                'REFERENCE_VERIFY', name, env.get(name), settings.get(setting_field(name)))
+        device = VERIFY_DEVICE[job['arm']]
+        assert env.get(device) == '1' == settings.get(setting_field(device)), (
+            'VERIFY_DEVICE', device, env.get(device), settings.get(setting_field(device)))
+    elif job['arm'] in VERIFY_DEVICE:
+        assert _effective(env, 'JETSPEC_VERIFY_STAGE_DEVICE') == '0', 'HYBRID_FUSED_STAGING'
+        assert env.get(VERIFY_DEVICE[job['arm']]) == '1', 'VERIFY_DEVICE'
     if recipe['method'] == 'jetspecpp':
         assert condition.get('bundle_artifact') == recipe['bundle_artifact'], 'ARTIFACT_IDENTITY'
         assert campaign['reads'][0]['manifest']['thresholds_sha256'] == recipe['thresholds_sha256']
         assert env['JETSPEC_CHAIN_MISS_REDRAFT'] == '1'
         assert env['JETSPEC_ROWS_RULE_CAP'] == '4'
-        assert env['JETSPEC_CHAIN_FIXED_CONFIG'] == ('J1-R1' if job['model'] == '8b' else 'J3-R3')
-        assert env.get('JETSPEC_VERIFY_REFERENCE', '0') == '0', 'PUBLIC_FAST_ENGINE_REQUIRED'
+        assert env['JETSPEC_CHAIN_FIXED_CONFIG'] == ('J3-R3' if 'j3r3' in groups else 'J1-R1')
+        # Both presets keep device verify. JETSPEC_VERIFY_REFERENCE=1 selects host verify.
+        assert env.get('JETSPEC_VERIFY_REFERENCE', '0') == '0', 'HOST_VERIFY_REFUSED'
         receipt.update(eos_region_events(raw['outputs'], metrics, text, 2048, eos, indices,
                                          measured['chain']['capacity_fallback']))
         assert receipt['ar_steps_inside_eos'] == 0, 'NONZERO_AR_STEPS_INSIDE_EOS'

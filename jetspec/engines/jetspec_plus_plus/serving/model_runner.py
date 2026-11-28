@@ -1264,6 +1264,9 @@ class ModelRunner(
         self.verify_plan_cache = setting(self, 'engine.engine_settings.verify_plan_cache', '0') == "1"
         self._jetspec_verify_device = setting(self, 'engine.engine_settings.jetspec_verify_device', '0') == "1"
         self._ssd_verify_device = setting(self, 'engine.engine_settings.ssd_verify_device', '0') == "1"
+        self._verify_stage_device_enabled = (
+            not is_draft and not has_state(self)
+            and setting(self, 'engine.engine_settings.verify_stage_device', '0') == "1")
         self._verify_stage_host_enabled = setting(self, 'engine.engine_settings.verify_stage_host', '0') == "1"
         self._verify_stage_early_enabled = setting(self, 'engine.engine_settings.verify_stage_early', '0') == "1"
         self._verify_plan_reuse_enabled = setting(self, 'engine.engine_settings.verify_plan_reuse', '0') == "1"

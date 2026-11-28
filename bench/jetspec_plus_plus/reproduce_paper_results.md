@@ -1,6 +1,8 @@
 # Reproduce Table 3
 
-This guide runs the Table 3 protocol on a GB200 pair with public checkpoints. The default arms are AR, DSpark and JetSpec++. JetSpec++ runs J1-R1 (8B) or
+This guide runs the Table 3 protocol with public checkpoints using the `b200-pair`
+and `gb200-pair` hardware profiles for both models, and `a100-pair` for 8B.
+The default arms are AR, DSpark and JetSpec++. JetSpec++ runs J1-R1 (8B) or
 J3-R3 (27B) with a four-row floor. DSpark enables optimized draft kernels
 for 8B. The 27B arm replays its sealed recipe with those options off.
 The README table records the paper's measurements. Release checkpoints and
@@ -52,10 +54,13 @@ Map each registration name below to an absolute directory, and name the director
 - `--resolve-only` prints every launch plan on CPU, without weights.
 - `--baselines dspark` is the default; AR and JetSpec++ always run.
 - `--arms` selects `AR,DS,JetSpec++` directly. AR is always included.
+- `--verify-cut embedgather --verify-cut glue8b` enables the two optional cuts on the 8B single-rank target in both DSpark and JetSpec++. Each flag can be used alone. Omit both flags for the default Table 3 run. Use the same flags when resuming or reducing an existing run.
+  To measure both verify cuts on the first 32 GSM8K prompts with CPU affinity disabled,
+  use `--verify-cut embedgather --verify-cut glue8b --cpu-pin off --benchmarks gsm8k --offsets 0`.
 - `--benchmarks gsm8k,math500` selects the benchmarks.
 - `--offsets 0` reads one group of 32 prompts per arm. Fewer than four groups print per-group values without pooling.
-- `--resume` keeps the groups that already validate and reads the rest. An invalid read moves to a numbered invalid subdirectory before its rerun.
-- `--reduce-only` validates and reduces existing outputs at the same output path.
+- `--resume` keeps the groups that already validate and reads the rest. A damaged read with matching launch settings moves to a numbered invalid subdirectory before its rerun.
+- `--reduce-only` validates and reduces existing outputs at the same output path. Both modes require the saved hardware profile, CPU affinity mode, and arm settings.
 
 The reader also needs `Qwen/Qwen3-0.6B` at revision `c1899de289a04d12100db370d81485cdf75e47ca`
 in the cache selected by `environment.SSD_HF_CACHE`, as the engine's generic draft slot.
@@ -68,10 +73,19 @@ for example with `hf download REPOSITORY --revision REVISION --local-dir DIRECTO
 - Each arm reads offsets 0, 32, 64 and 96, at temperature 0, batch size 1, a 2048-token cap and EOS stopping. AR is always included as the speedup denominator.
 - Every group must validate before it enters the table. Repeated runs of a group receive the weight of one group.
 - Rule A cuts capped repetition loops only in analysis, and it keeps the closing round's complete time.
-- Tau includes all retained rounds. Throughput, round, verify, hit and conditional tau omit each request's first decode round. Exposed is round minus verify.
+- Tau includes all retained rounds. Throughput, round, verify, hit and conditional tau omit each request's first decode round. Beyond verify is the mean round time minus the mean device-timer verify time.
+- The 8B JetSpec++ arm selects the `reference` preset in `jetspec/engines/jetspec_plus_plus/config/engine.json`. The 27B arm selects `fast-sm100` with host staging (`JETSPEC_VERIFY_STAGE_HOST=1`).
+- DSpark and JetSpec++ both use N=1 device verify. The default and sm100 8B plans use fused device staging. The 27B speculative plans leave fused device staging off.
+- Select an explicit A100 hardware profile with `--hardware` to use the measured 8B staging defaults. DS and the JetSpec++ reference use early pinned-host blob staging with plan reuse and lean planning. DS and JetSpec++ also write proposals directly into the graph input.
+- For 8B, every arm, including AR, runs the target model's own kernels. The 27B arms replay the upstream sealed recipes.
+- Every read validates its resolved verifier and staging settings (`paper/protocol.py`).
+- Per-round timing (anatomy lite) is on in every arm.
+- The verify column shows the mean device time for the target forward pass plus acceptance across steady rounds when device samples are available. Proposal staging precedes the timer. The commit tail, which includes JetSpec++ outcome packing and submission, is reported separately as `target_verify_commit_tail_ms_p50`.
+- In a 27B check on A100, enabling the optional DSpark draft kernels changed draft numerics and moved round boundaries. Tokens could then differ at near ties of the target. With the draft kernels off, the DSpark verify path matched the earlier release on the checked prompts.
+- Compare tokens of two trees on one compiler cache. Each cache tunes its own Triton kernels, so separate caches can flip near-tie tokens.
 
 ## GB200 notes
 
-- The JetSpec++ pair arms pin each rank to CPUs on its GPU's NUMA node. Unpinned reads of the 8B arm ran 5 to 10 percent slower.
+- Every arm defaults to `--cpu-pin auto`, which pins each rank to CPUs on its GPU's NUMA node, while the paper's Table 3 pinned only the JetSpec++ pair. Unpinned reads of the 8B JetSpec++ arm ran slower.
 - All groups of one command share the compiler cache in `<output-dir>/compiler-cache`, so only the first group of each arm compiles.
 - On a cold cache, a pinned pair's warmup can exceed the 10-minute NCCL timeout of its first receive. The command then reruns that group once with the warm cache and keeps the failed log as `read.failed.log`.

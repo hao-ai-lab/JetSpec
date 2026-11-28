@@ -15,8 +15,14 @@ def prepare_single_verify_tensors(proposals, cached_tokens, block_table, block_s
     return proposals, positions, cu_q, cu_k, width, cached_tokens + width, slots
 
 
-def stage_single_verify_inputs(buffers, proposals, cached_tokens, block_table, block_size, *, input_staged=False):
+def stage_single_verify_inputs(buffers, proposals, cached_tokens, block_table, block_size, *,
+                               input_staged=False, fused=False):
     """Build one verify row directly in the replay buffers."""
+    if fused and proposals.is_cuda:
+        from jetspec.engines.jetspec_plus_plus.kernels.verify.stage_inputs import stage_inputs
+        stage_inputs(buffers, proposals, cached_tokens, block_table, block_size,
+                     input_staged=input_staged)
+        return
     width = proposals.shape[0]
     if not input_staged:
         buffers["input_ids"][:width].copy_(proposals)

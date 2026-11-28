@@ -394,6 +394,7 @@
       "JETSPEC_VERIFY_STAGE_BLOB": "engine_settings.verify_stage_blob",
       "JETSPEC_VERIFY_STAGE_BLOB_FAST": "engine_settings.verify_stage_blob_fast",
       "JETSPEC_VERIFY_STAGE_BLOB_FAST_CHECK": "engine_settings.verify_stage_blob_fast_check",
+      "JETSPEC_VERIFY_STAGE_DEVICE": "engine_settings.verify_stage_device",
       "JETSPEC_VERIFY_STAGE_EARLY": "engine_settings.verify_stage_early",
       "JETSPEC_VERIFY_STAGE_HOST": "engine_settings.verify_stage_host",
       "JETSPEC_VERIFY_SYNC_AUDIT": "engine_settings.jetspec_verify_sync_audit",

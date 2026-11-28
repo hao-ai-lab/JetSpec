@@ -496,6 +496,7 @@ class LLMEngine:
                     metrics=METRICS,
                     max_context=config.max_model_len,
                     max_num_seqs=config.max_num_seqs,
+                    target_model_runner=self.model_runner,
                 )
             elif self.sync_drafter_checkpoint_dir:
                 speculator = baseline_module('speculator_sync_drafter').SpeculatorSyncDrafter(

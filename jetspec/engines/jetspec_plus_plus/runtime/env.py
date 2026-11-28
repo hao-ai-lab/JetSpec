@@ -6,7 +6,7 @@ Ranks consume config; compatibility callers supply their values explicitly.
 from __future__ import annotations
 import difflib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 
@@ -34,6 +34,8 @@ class Requires:
     when: tuple = None
     why: str = ""
     always: bool = False
+    # A rule of the N=1 device-verify round; it also holds for block-head device verify.
+    device: bool = False
 
 @dataclass(frozen=True)
 class Refuses:
@@ -166,8 +168,14 @@ def inert_requirements(environ, *, jetspec=True):
         except ValueError:
             pass
     waived = environ.get(_ROWS_WAIVER[0]) == _ROWS_WAIVER[1]
+    # Block-head device verify stages and plans the same N=1 round, with its own device flag.
+    ssd_device = (not jetspec and
+                  _effective(environ, _name('engine', 'engine_settings.ssd_verify_device')) == "1")
     for rule in REQUIREMENTS:
-        if not (jetspec or rule.always):
+        if ssd_device and rule.device:
+            if rule.flag == _name('engine', 'engine_settings.jetspec_verify_device'):
+                rule = replace(rule, flag=_name('engine', 'engine_settings.ssd_verify_device'))
+        elif not (jetspec or rule.always):
             continue
         if rule.name not in environ or (rule.when is not None and environ[rule.name] not in rule.when):
             continue

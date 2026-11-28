@@ -200,8 +200,10 @@ class TargetRunner(ModelRunner):
         max_bs = max(batches)
         width = self.config.speculate_k + 1
         rows = max_bs * width
+        # The JetSpec pair and the block head verify through the same N=1 device round.
+        device_verify = self._jetspec_verify_device or self._ssd_verify_device
         if self._verify_stage_blob_enabled:
-            if max_bs != 1 or not self._verify_stage_host_enabled or not self._jetspec_verify_device:
+            if max_bs != 1 or not self._verify_stage_host_enabled or not device_verify:
                 raise RuntimeError("JETSPEC_VERIFY_STAGE_BLOB requires N=1 device and host staging")
             blob_bytes = width * 12 + (20 if self._verify_plan_lean_enabled else 16)
             device_blob = torch.zeros(blob_bytes, dtype=torch.uint8, device=self.device)
@@ -247,7 +249,7 @@ class TargetRunner(ModelRunner):
                                      dtype=self.hf_config.torch_dtype, device=self.device)
         self._jetspec_mixed_vars = gv
         if self._verify_input_direct_enabled:
-            if max_bs != 1 or self.num_tp_gpus != 1 or not self._jetspec_verify_device:
+            if max_bs != 1 or self.num_tp_gpus != 1 or not device_verify:
                 raise RuntimeError("JETSPEC_VERIFY_INPUT_DIRECT requires N=1 TP1 device verify")
             self._jetspec_n1_context = {
                 query_width: context_state.Context(
@@ -329,7 +331,7 @@ class TargetRunner(ModelRunner):
         report_target_w4a8()
         self._jetspec_mixed_pool = pool
         if self._verify_plan_reuse_enabled:
-            if max_bs != 1 or not self._jetspec_verify_device:
+            if max_bs != 1 or not device_verify:
                 raise RuntimeError("JETSPEC_VERIFY_PLAN_REUSE requires N=1 device verify")
             for query_width in (1, width):
                 self._guard_verify_plan_reuse(
@@ -367,7 +369,7 @@ class TargetRunner(ModelRunner):
                         causal_only=True)
         if ((setting(self, 'engine.engine_settings.verify_stage_host', '0') == "1" or
              setting(self, 'engine.engine_settings.verify_stage_early', '0') == "1")
-                and setting(self, 'engine.engine_settings.jetspec_verify_device', '0') == "1"):
+                and device_verify):
             self._jetspec_verify_stage_host = {
                 query_width: torch.empty(query_width * 2 + 2, dtype=torch.int64,
                                          device="cpu", pin_memory=self.device.type == "cuda")
@@ -546,7 +548,7 @@ class TargetRunner(ModelRunner):
                 plan_host["context_lens"][0] = kv_len
                 plan_host["kv_indptr"][1] = pages
                 plan_host["kv_last_page_len"][0] = (kv_len - 1) % self.block_size + 1
-        host_stage = stage_host and verify_device
+        host_stage = stage_host and (verify_device or ssd_verify_device)
         if early:
             source = (getattr(seq, "_jetspec_verify_proposal_host", None)
                       if host_stage else proposals)
@@ -589,15 +591,9 @@ class TargetRunner(ModelRunner):
                         self.block_size, self._jetspec_verify_stage_host[width],
                         input_staged=direct)
             else:
-                if direct:
-                    stage_single_verify_inputs(
-                        gv, proposals[:width], prefix_len,
-                        gv["block_tables"][0], self.block_size,
-                        input_staged=True)
-                else:
-                    stage_single_verify_inputs(
-                        gv, proposals[:width], prefix_len,
-                        gv["block_tables"][0], self.block_size)
+                stage_single_verify_inputs(
+                    gv, proposals[:width], prefix_len, gv["block_tables"][0], self.block_size,
+                    input_staged=direct, fused=getattr(self, "_verify_stage_device_enabled", False))
         if (getattr(self, "_verify_input_direct_enabled", False) and
                 hasattr(self, "_jetspec_n1_context")):
             context_state._CONTEXT = self._jetspec_n1_context[width]
@@ -621,7 +617,7 @@ class TargetRunner(ModelRunner):
             replay_started = time.perf_counter()
             timing = getattr(self, '_anatomy_lite', None)
             if timing is not None:
-                timing.gpu_begin()
+                timing.gpu_begin(device_verify=True)
             graph.replay()
             logits_started = time.perf_counter()
             # lm_head keeps a leading batch dim; greedy accept wants [width, vocab].
@@ -1253,6 +1249,9 @@ class Verifier(VerifierBase):
             late_record(seq)
         for site, duration in site_ms.items():
             self.metrics.setdefault(f"jetspec_device_{site}_host_ms", []).append(duration)
+        timing = getattr(self.target_model_runner, '_anatomy_lite', None)
+        if timing is not None:
+            timing.verify_accept_begin()
         if temperature == 0:
             counts, recoveries = greedy_accept_device(logits[None], proposal[None])
         else:
@@ -1260,20 +1259,23 @@ class Verifier(VerifierBase):
             counts, recoveries = point_mass_accept_device(
                 logits[None], proposal[None], temperatures,
                 sampler_x=self.sampler_x, async_fan_out=self.async_fan_out)
+        if timing is not None:
+            timing.verify_accept_end()
         accepted = perf_counter()
         count, recovery = counts[0], recoveries[0]
         suffix_len = count + 1
         if has_state(self.target_model_runner):
             self.target_model_runner.commit_state(suffix_len)
         outcome_fused = getattr(self, "_jetspec_verify_outcome_fused", False)
+        verify_cut_glue8b = getattr(self, "_verify_cut_glue8b", False)
         if outcome_fused:
             if blockhead or self.device.type != "cuda" or not self._jetspec_verify_device:
                 raise RuntimeError("JETSPEC_VERIFY_OUTCOME_FUSED requires N=1 CUDA JetSpec device verify, not blockhead")
         else:
             stage_committed_ids(seq, proposal,
                 capacity=self.target_model_runner.config.max_model_len + self.lookahead + 2)
-            # The second stage below writes the same slot after the packet D2H is queued.
-            if taps is not None and not getattr(self, "_verify_cut_glue8b", False):
+            # JetSpec++ without the glue cut writes this slot again after queuing its packet D2H.
+            if taps is not None and not verify_cut_glue8b:
                 stage_committed_taps(seq, taps,
                     capacity=self.target_model_runner.config.max_model_len + self.lookahead + 1)
 
@@ -1282,15 +1284,18 @@ class Verifier(VerifierBase):
             # block head consumes accepted target taps directly; it has no wire.
             if taps is None:
                 raise RuntimeError("block-head device verify requires target hidden states")
-            stage_committed_taps(seq, taps,
-                capacity=self.target_model_runner.config.max_model_len + self.lookahead + 1)
+            if verify_cut_glue8b:
+                stage_committed_taps(seq, taps,
+                    capacity=self.target_model_runner.config.max_model_len + self.lookahead + 1)
             host_pair = torch.empty(2, dtype=torch.int64, device="cpu",
                                     pin_memory=self.device.type == "cuda")
             host_pair.copy_(torch.stack((count, recovery)),
                             non_blocking=self.device.type == "cuda")
             if self.device.type == "cuda":
-                mirror_event = torch.cuda.Event(enable_timing=False)
-                mirror_event.record(torch.cuda.current_stream(self.device))
+                mirror_event = timing.verify_commit() if timing is not None else None
+                if mirror_event is None:
+                    mirror_event = torch.cuda.Event(enable_timing=False)
+                    mirror_event.record(torch.cuda.current_stream(self.device))
                 mirror_event.synchronize()
             committed, recovery_id = int(host_pair[0]) + 1, int(host_pair[1])
             suffix = seq.token_ids[seq.num_cached_tokens:seq.num_cached_tokens + committed]
@@ -1412,11 +1417,13 @@ class Verifier(VerifierBase):
         # staging before the one wait needed by host sequence metadata.
         host_words.copy_(outcome, non_blocking=outcome.is_cuda)
         if outcome.is_cuda:
-            mirror_event = getattr(seq, "_jetspec_packet_mirror_event", None)
+            mirror_event = timing.verify_commit() if timing is not None else None
             if mirror_event is None:
-                mirror_event = torch.cuda.Event(enable_timing=False)
-                seq._jetspec_packet_mirror_event = mirror_event
-            mirror_event.record(torch.cuda.current_stream(self.device))
+                mirror_event = getattr(seq, "_jetspec_packet_mirror_event", None)
+                if mirror_event is None:
+                    mirror_event = torch.cuda.Event(enable_timing=False)
+                    seq._jetspec_packet_mirror_event = mirror_event
+                mirror_event.record(torch.cuda.current_stream(self.device))
         if taps is not None and not outcome_fused:
             stage_committed_taps(seq, taps,
                 capacity=self.target_model_runner.config.max_model_len + self.lookahead + 1)

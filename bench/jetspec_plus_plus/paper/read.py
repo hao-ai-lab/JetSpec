@@ -1,9 +1,10 @@
-"""Execute exactly the public configuration recorded by the Table 3 planner."""
+"""Launch a Table 3 arm from its sealed plan."""
 import json
 import os
 from pathlib import Path
 import sys
 
+from .protocol import launch_record
 from jetspec.engines.jetspec_plus_plus.launch import cli
 from jetspec.engines.jetspec_plus_plus.launch import runner
 from jetspec.engines.jetspec_plus_plus.launch.entry import granted_devices
@@ -15,11 +16,17 @@ def main(path):
     # Plan device indices count from the first card the scheduler grants, as the serving
     # entry's do. The runner reads physical cards, so the indices map here.
     args.devices = granted_devices(args.devices, os.environ.get('CUDA_VISIBLE_DEVICES'))
-    args.resolved_recipe = plan['runtime_recipe']
-    args.config_read = plan['composition']
+    args.config_read = launch_record(plan['composition'])
+    args.resolved_recipe = (plan['runtime_recipe'] if args.config_read is plan['composition']
+                            else args.config_read['recipe'])
     # Published calibration directories need their registration-name alias.
     host = (json.loads(Path(args.host_values).read_text()) if args.host_values else
             {'schema': runner.HOST_VALUES_SCHEMA, 'environment': {}, 'artifacts': {}})
+    profile = plan.get('hardware_profile')
+    recipe_arch = args.resolved_recipe['cuda_arch']
+    if profile is not None and host.get('cuda_arch') not in (None, recipe_arch):
+        raise ValueError(f"hardware profile {profile!r} selects CUDA architecture {recipe_arch!r}, "
+                         f"but the host file specifies {host['cuda_arch']!r}")
     key = args.resolved_recipe.get('bundle_artifact')
     alias = Path(path).parent / 'bundles' / key if key else None
     if alias and alias.is_symlink() and key in host['artifacts']:

@@ -736,7 +736,9 @@ class StaticBlockheadGraph:
         k: int,
         *,
         target_hidden: torch.Tensor,
+        before_sync=None,
     ) -> BlockheadProposal:
+        """Draft one block; ``before_sync`` runs host work while the draft is still on the GPU."""
         length = int(target_hidden.shape[1])
         validate_graph_context_length(length, capacity=self.capacity)
         if length < self._cache_length:
@@ -789,6 +791,9 @@ class StaticBlockheadGraph:
         hidden = self._query_hidden[:, self.draft_offset:].clone() if parity_root is not None else None
         base_logits = self._query_logits[:, self.draft_offset:].clone() if parity_root is not None else None
         end_event.record()
+        if before_sync is not None:
+            # end_event already closes the draft timing; the work queued here runs after it.
+            before_sync()
         end_event.synchronize()
 
         if parity_root is not None:

@@ -148,5 +148,20 @@
     "kind": "fast",
     "profile": "current",
     "record": "none"
+  },
+  "reference": {
+    "extends": "fast",
+    "release_finished_requests": true,
+    "engine_settings": {
+      "verify_input_direct": "0",
+      "verify_input_view": "0",
+      "verify_plan_lean": "0",
+      "verify_plan_reuse": "0",
+      "verify_stage_blob": "0",
+      "verify_stage_blob_fast": "0",
+      "verify_stage_device": "1",
+      "verify_stage_early": "0",
+      "verify_stage_host": "0"
+    }
   }
 }

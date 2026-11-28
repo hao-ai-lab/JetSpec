@@ -8,6 +8,7 @@ are averaged before pooling groups, so repeats do not increase its weight.
 import argparse
 import csv
 import json
+from math import isclose
 import os
 from pathlib import Path
 from statistics import mean
@@ -15,9 +16,10 @@ import subprocess
 import sys
 
 from . import protocol
-from .analyze import aggregate, per_prompt
+from .analyze import aggregate, per_prompt, percentile
 from .rule_a import rule_a
 from jetspec.engines.jetspec_plus_plus.launch import runner
+from jetspec.engines.jetspec_plus_plus.runtime.round_timing import VERIFY_DEVICE_FIELDS
 
 ROOT = Path(__file__).resolve().parents[3] / 'jetspec/engines/jetspec_plus_plus'
 MODELS = {'qwen3-8b': '8b', 'qwen3.8-27b': '27b'}
@@ -28,7 +30,8 @@ METHOD_ARMS = {'8b': 'JetSpec++', '27b': 'JetSpec++'}
 OFFSETS = (0, 32, 64, 96)
 WEIGHTS = dict(tok_s='steady_ms', tau='rounds', round='steady_rounds',
                verify='verify_rounds', hit='cache_rounds',
-               tau_hit='hit_rounds', tau_miss='miss_rounds')
+               tau_hit='hit_rounds', tau_miss='miss_rounds',
+               target_verify_device_ms_mean='steady_rounds')
 
 
 def parser():
@@ -37,11 +40,16 @@ def parser():
     p.add_argument('--host-values', type=Path)
     p.add_argument('--artifacts-dir', type=Path)
     p.add_argument('--devices', default='0,1')
+    p.add_argument('--cpu-pin', choices=('auto', 'off'), default='auto',
+                   help='CPU affinity for each rank (default: auto)')
+    p.add_argument('--hardware', metavar='PROFILE', help='use one hardware profile for all arms')
     p.add_argument('--benchmarks', default='gsm8k,math500')
     p.add_argument('--baselines', default='dspark',
                    help='comma-separated baselines beside AR and JetSpec++: dspark, '
                         'or all for the paper population')
     p.add_argument('--arms', help='comma-separated protocol arm names, overriding --baselines; AR is always included')
+    p.add_argument('--verify-cut', action='append', default=[], choices=protocol.VERIFY_CUTS,
+                   help='enable a shared 8B verify cut on DSpark and JetSpec++ (repeatable)')
     p.add_argument('--offsets', default='0,32,64,96',
                    help='prompt groups to read; fewer than four prints per-group values without pooling')
     p.add_argument('--assets', choices=('release',), default='release', help='public release checkpoints')
@@ -55,6 +63,8 @@ def parser():
 
 def jobs(args):
     model = MODELS[args.model]
+    if model == '27b' and args.hardware is not None and protocol.hardware_cuda_arch(args.hardware) != '10.0':
+        raise ValueError(f'Qwen3.8-27B Table 3 requires an sm100 hardware profile, got {args.hardware!r}')
     if args.arms:
         arms = args.arms.split(',')
     else:
@@ -65,6 +75,7 @@ def jobs(args):
         arms = ['AR', *(names[name] for name in chosen), METHOD_ARMS[model]]
     if set(arms) - set(PAPER_ARMS[model]):
         raise ValueError('arms must be selected from ' + ','.join(PAPER_ARMS[model]))
+    protocol.validate_verify_cut_selection(model, arms, args.verify_cut)
     benchmarks = args.benchmarks.split(',')
     if not benchmarks or set(benchmarks) - {'gsm8k', 'math500'} or len(set(benchmarks)) != len(benchmarks):
         raise ValueError('benchmarks must be distinct gsm8k,math500 names')
@@ -79,8 +90,11 @@ def jobs(args):
             if arm not in arms and arm != 'AR':
                 continue
             for offset in offsets:
-                yield dict(model=model, dataset=dataset, arm=arm, offset=offset,
+                job = dict(model=model, dataset=dataset, arm=arm, offset=offset,
                            devices=args.devices if protocol.ARMS[model][arm][2] == 'pair' else devices[0])
+                if args.verify_cut and arm in protocol.VERIFY_CUT_ARMS:
+                    job['verify_cuts'] = list(dict.fromkeys(args.verify_cut))
+                yield job
 
 
 def write_json(path, value):
@@ -99,14 +113,15 @@ def sealed_source(model, dataset, tokenizer=None):
     return source
 
 
-def prepare(job, directory, args):
+def prepare(job, directory, args, *, write_prompts=True):
     directory.mkdir(parents=True, exist_ok=True)
     source = sealed_source(job['model'], job['dataset'])
     group = protocol.select_group(source, job['offset'], 32, protocol.HASHES[job['model']][job['dataset']])
     prompts = directory / 'prompts.json'
-    if not args.reduce_only:
+    if write_prompts and not args.reduce_only:
         write_json(prompts, group)
-    record = protocol.read_record(job, directory / 'read.json', args.output_dir / 'compiler-cache')
+    record = protocol.read_record(job, directory / 'read.json', args.output_dir / 'compiler-cache',
+                                  cpu_pin=args.cpu_pin, hardware=args.hardware)
     recipe = record['recipe']
     lookahead = max(runner.MIN_LOOKAHEAD, int(recipe['environment'].get('JETSPEC_BLOCK_SIZE_READ', '16')))
     needed = max(len(p['token_ids']) for p in group['prompts']) + 2048 + lookahead
@@ -130,10 +145,14 @@ def set_aside(directory):
     return target
 
 
-def launch_plan(job, argv):
+def launch_plan(job, argv, *, hardware=None):
     args = runner._parser().parse_args(argv[3:])
-    record = protocol.read_record(job, args.output_json, args.cache_root)
-    return dict(**job, composition=record, runtime_recipe=record['recipe'], argv=argv)
+    record = protocol.read_record(job, args.output_json, args.cache_root,
+                                  cpu_pin=args.cpu_pin, hardware=hardware)
+    plan = dict(**job, composition=record, runtime_recipe=record['recipe'], argv=argv)
+    if hardware is not None:
+        plan['hardware_profile'] = hardware
+    return plan
 
 
 def reduce_rows(rows):
@@ -153,22 +172,48 @@ def reduce_rows(rows):
                   verify=cut['verify_mean_ms'], hit=cut['cache_hit'],
                   tau_hit=sum(c for h, c in split if h)/hits if hits else None,
                   tau_miss=sum(c for h, c in split if not h)/misses if misses else None)
+    device_samples = {}
+    for field in VERIFY_DEVICE_FIELDS:
+        samples = [v for r in rows for v in r.get(f'{field}_values', [])[1:]]
+        if samples:
+            assert len(samples) == len(steady) and None not in samples, 'VERIFY_DEVICE_STEADY_COVERAGE'
+        device_samples[field] = samples
+        values[f'{field}_p50'] = percentile(samples, .5)
+    device_verify = device_samples['target_verify_device_ms']
+    device_mean = mean(device_verify) if device_verify else None
+    values['target_verify_device_ms_mean'] = device_mean
+    values['exposed_device'] = values['round'] - device_mean if device_mean is not None else None
     weights = dict(rounds=stats['rounds'], steady_ms=sum(r['steady_ms'] for r in rows),
                    steady_rounds=len(steady), verify_rounds=len(verify), cache_rounds=len(cache),
                    hit_rounds=hits, miss_rounds=misses)
-    return dict(values=values, weights=weights, loop_count=cut['loop_count'])
+    return dict(values=values, weights=weights, loop_count=cut['loop_count'],
+                verify_device_samples=device_samples)
 
 
-def reduce_directory(directory, job, source):
+def reduce_directory(directory, job, source, *, requested_plan=None):
     output = directory / 'read.json'
+    plan = json.loads((directory/'plan.json').read_text())
+    if requested_plan is not None:
+        protocol.validate_saved_plan(plan, requested_plan)
+    record = plan['composition']
+    cuda_arch = record['recipe']['cuda_arch']
+    if plan.get('hardware_profile') is None:
+        # Named profiles select the architecture. Legacy defaults let the host
+        # file supply it, including the documented 8B GB200 launch.
+        saved_args = runner._parser().parse_args(plan['argv'][3:])
+        requested_args = runner._parser().parse_args(requested_plan['argv'][3:]) if requested_plan else None
+        host_values = (requested_args.host_values if requested_args else None) or saved_args.host_values
+        if host_values is not None and Path(host_values).is_file():
+            cuda_arch = runner.resolve_cuda_arch(record['recipe'], runner.load_host_values(host_values))
+    campaign_path = Path(str(output) + '.campaign.json')
+    campaign = json.loads(campaign_path.read_text())
+    receipt = protocol.validate_read(output, directory/'read.log', job, directory/'prompts.json',
+                                     source, record, campaign=campaign, cuda_arch=cuda_arch)
     saved_path = directory / 'validated-reads.json'
     if saved_path.exists():
         saved = json.loads(saved_path.read_text())[0]
         assert protocol.sha256(output) == saved['output_sha256'], 'OUTPUT_RECEIPT_SHA'
-        assert protocol.sha256(Path(str(output) + '.campaign.json')) == saved['campaign_sha256'], 'CAMPAIGN_RECEIPT_SHA'
-    record = json.loads((directory/'plan.json').read_text())['composition']
-    receipt = protocol.validate_read(output, directory/'read.log', job, directory/'prompts.json', source, record)
-    campaign = json.loads(Path(str(output) + '.campaign.json').read_text())
+        assert protocol.sha256(campaign_path) == saved['campaign_sha256'], 'CAMPAIGN_RECEIPT_SHA'
     raw = json.loads(output.read_text())
     measured = campaign['reads'][0]['measured']
     populations = json.loads(Path(str(output) + '.populations.json').read_text())['populations']
@@ -181,30 +226,68 @@ def reduce_directory(directory, job, source):
     assert abs(eos['tps_pooled']/native.get('tps_eos_stopped',native.get('tps_pooled'))-1) < 1e-10, 'NATIVE_TPS_MISMATCH'
     assert abs(eos['tau_eos']/native.get('tau_eos_stopped',native.get('tau_eos'))-1) < 1e-10, 'NATIVE_TAU_MISMATCH'
     result = dict(**job, **reduce_rows(rows), receipt=receipt)
+    values = result['values']
+    values['verify_host'] = values['verify']
+    values['verify'] = values['target_verify_device_ms_mean']
     write_json(directory/'validated-reads.json', [receipt])
     return result
+
+
+def weighted_median(samples):
+    if not samples:
+        return None
+    samples = sorted(samples)
+    half = sum(weight for _, weight in samples) / 2
+    cumulative = 0
+    for i, (value, weight) in enumerate(samples):
+        cumulative += weight
+        if isclose(cumulative, half, rel_tol=1e-12):
+            return (value + samples[i+1][0]) / 2
+        if cumulative > half:
+            return value
 
 
 def pool(reads):
     result = []
     for model, dataset, arm in dict.fromkeys((r['model'], r['dataset'], r['arm']) for r in reads):
-        offsets = {r['offset'] for r in reads if (r['model'],r['dataset'],r['arm']) == (model,dataset,arm)}
+        arm_reads = [r for r in reads if (r['model'],r['dataset'],r['arm']) == (model,dataset,arm)]
+        offsets = {r['offset'] for r in arm_reads}
         if offsets != set(OFFSETS):
             raise ValueError(f'incomplete population: {model}/{dataset}/{arm}: {sorted(offsets)}')
         groups = []
+        device_samples = {field: [] for field in VERIFY_DEVICE_FIELDS}
         for offset in OFFSETS:
-            runs = [r for r in reads if (r['model'], r['dataset'], r['arm'], r['offset']) == (model,dataset,arm,offset)]
+            runs = [r for r in arm_reads if r['offset'] == offset]
             if not runs:
                 raise ValueError(f'incomplete population: {model}/{dataset}/{arm}/{offset}')
-            groups.append(dict(values={k: mean(vs) if (vs := [r['values'][k] for r in runs if r['values'][k] is not None]) else None
+            # Keep the original host means for the host-based statistics.
+            group_values = [dict(r['values'], verify=r['values'].get('verify_host', r['values']['verify']),
+                                 target_verify_device_ms_mean=r['values'].get('target_verify_device_ms_mean'))
+                            for r in runs]
+            groups.append(dict(values={k: mean(vs) if (vs := [v[k] for v in group_values if v[k] is not None]) else None
                                         for k in WEIGHTS},
                                weights={k: mean(r['weights'][k] for r in runs) for k in set(WEIGHTS.values())}))
+            for field, samples in device_samples.items():
+                samples.extend((v, 1 / len(runs)) for r in runs
+                               for v in r.get('verify_device_samples', {}).get(field, ()))
         values = {}
         for key, weight in WEIGHTS.items():
             pairs = [(g['values'][key], g['weights'][weight]) for g in groups
                      if g['values'][key] is not None and g['weights'][weight]]
             values[key] = sum(v*w for v,w in pairs)/sum(w for _,w in pairs) if pairs else None
         values['exposed'] = values['round'] - values['verify'] if values['verify'] is not None else None
+        # Round and device means must cover the same steady-round population.
+        if any(r['weights']['steady_rounds'] and r['values'].get('target_verify_device_ms_mean') is None
+               for r in arm_reads):
+            values['target_verify_device_ms_mean'] = None
+        device_mean = values['target_verify_device_ms_mean']
+        values['exposed_device'] = values['round'] - device_mean if device_mean is not None else None
+        for field, samples in device_samples.items():
+            complete = all(len(r.get('verify_device_samples', {}).get(field, ()))
+                           == r['weights']['steady_rounds'] for r in arm_reads)
+            values[f'{field}_p50'] = weighted_median(samples) if complete else None
+        values['verify_host'] = values['verify']
+        values['verify'] = device_mean
         result.append(dict(model=model, dataset=dataset, arm=arm,
                            gpus=2 if protocol.ARMS[model][arm][2] == 'pair' else 1, **values))
     for row in result:
@@ -219,7 +302,8 @@ def formatted(row):
     return [row['model'], row['dataset'], NAMES.get(row['arm'], row['arm']), str(row['gpus']),
             f"{cell('tok_s',1)} ({cell('speedup')}x)", cell('tau'),
             cell('hit',1,100) + ('%' if row['hit'] is not None else ''),
-            cell('tau_hit'), cell('tau_miss'), cell('round'), cell('verify'), cell('exposed')]
+            cell('tau_hit'), cell('tau_miss'), cell('round'), cell('verify'),
+            cell('verify_host'), cell('exposed_device')]
 
 
 def main(argv=None):
@@ -238,23 +322,32 @@ def run(args):
                PYTHONPATH=os.pathsep.join(filter(None, [str(repo), os.environ.get('PYTHONPATH')])))
     for job in jobs(args):
         directory = output / job['dataset'] / job['arm'] / f"p{job['offset']:03d}"
-        source, command = prepare(job, directory, args)
-        plan = launch_plan(job, command)
+        resume = args.resume and not args.resolve_only and (directory/'read.json').exists()
+        source, command = prepare(job, directory, args, write_prompts=not resume)
+        plan = launch_plan(job, command, hardware=args.hardware)
         plans.append(plan)
-        if not args.reduce_only:
-            write_json(directory/'plan.json', plan)
         if args.resolve_only:
+            if not args.reduce_only:
+                write_json(directory/'plan.json', plan)
             print(json.dumps(plan, sort_keys=True))
             continue
+        if args.reduce_only:
+            reads.append(reduce_directory(directory, job, source, requested_plan=plan))
+            continue
         done = None
-        if args.resume and (directory/'read.json').exists():
+        if resume:
             try:
-                done = reduce_directory(directory, job, source)
+                done = reduce_directory(directory, job, source, requested_plan=plan)
+            except protocol.ReadSettingsMismatch:
+                raise
             except (AssertionError, KeyError, OSError, ValueError) as error:
                 print(f"RERUN {job['dataset']} {job['arm']} p{job['offset']:03d}: {error}", flush=True)
-        if done is None and not args.reduce_only:
+        if done is None:
             if args.resume:
                 set_aside(directory)
+            if resume:
+                prepare(job, directory, args)
+            write_json(directory/'plan.json', plan)
             for attempt in (1, 2):
                 with (directory/'read.log').open('w') as log:
                     rc = subprocess.run([sys.executable, '-m', 'bench.jetspec_plus_plus.paper.read',
@@ -286,7 +379,7 @@ def run(args):
         writer = csv.DictWriter(stream, fieldnames=list(table[0]))
         writer.writeheader()
         writer.writerows(table)
-    print('model | benchmark | method | GPUs | tok/s (speedup) | tau | hit | tau_hit | tau_miss | round | verify | exposed')
+    print('model | benchmark | method | GPUs | tok/s (speedup) | tau | hit | tau_hit | tau_miss | round | verify | verify host | beyond verify')
     for row in table:
         print(' | '.join(formatted(row)))
     return 0
