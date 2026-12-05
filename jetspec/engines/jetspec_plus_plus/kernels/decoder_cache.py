@@ -1,4 +1,5 @@
 """Opt-in decoder K norm, rotary and slot write in one BF16 launch."""
+from jetspec.engines.jetspec_plus_plus.draft import smallm_kn
 import torch
 from torch.nn import functional as F
 
@@ -18,11 +19,12 @@ def project_into_cache(layer, fused, hidden, pending, rope, cache, prefix_slots,
         normed = fused.fast_rms_norm(hidden, layer.input_layernorm.weight,
                                      layer.input_layernorm.variance_epsilon)
     else:
-        normed, hidden = fused.fast_add_rms_norm(
-            *pending, layer.input_layernorm.weight, layer.input_layernorm.variance_epsilon)
+        from jetspec.engines.jetspec_plus_plus.kernels.trim_jpass import take
+        # draft_trim_jpass: a Ready pair already carries this norm (the previous MLP block applied it)
+        normed, hidden = take(pending, layer.input_layernorm, fused)
     weight, bias, widths = attn._decoder_qkv
     from jetspec.engines.jetspec_plus_plus.models.target_linear import packed_draft_linear
-    qp, kp, vp = packed_draft_linear(normed, weight, bias).split(widths, -1)
+    qp, kp, vp = packed_draft_linear(normed, smallm_kn.weight_for(weight, normed), bias).split(widths, -1)
     tokens, dim = source.shape[1], attn.head_dim
     cos, sin = rope
     from jetspec.engines.jetspec_plus_plus.runtime.kernel_profiles import kernel_enabled

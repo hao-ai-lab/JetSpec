@@ -92,6 +92,20 @@ class CandidateChannel:
             for _ in range(completed):
                 self._post_jetspec_candidate_receive()
 
+    def _candidate_slab(self, capacity, first_id):
+        from jetspec.engines.jetspec_plus_plus.serving.settings import setting
+        from jetspec.engines.jetspec_plus_plus.draft.live_rows import candidate_wire_numel
+        from jetspec.engines.jetspec_plus_plus.verify.device_verify import VerifyCandidateSlab
+        slab = getattr(self, '_launch_ahead_slab', None)
+        if slab is None:
+            if setting(self, 'engine.engine_settings.pair_candidate_device', '0') == '1':
+                raise RuntimeError('pair candidate device slab was not initialized during warmup')
+            slab = self._launch_ahead_slab = VerifyCandidateSlab(
+                candidate_wire_numel(capacity, self.jetspec_hyp,
+                    branch_count(run_config=self.run_config), run_config=self.run_config),
+                device=self.device, first_id=first_id)
+        return slab
+
     def _post_jetspec_candidate_receive(self) -> None:
         from jetspec.engines.jetspec_plus_plus.serving.settings import setting
         from jetspec.engines.jetspec_plus_plus.runtime.kernel_profiles import kernel_enabled
@@ -127,6 +141,18 @@ class CandidateChannel:
                         if setting(self, 'engine.engine_settings.reference_candidate_main', '0') == "1":
                             from jetspec.engines.jetspec_plus_plus.wire.candidate_transport import MainThreadCandidateReceiver
                             receiver = MainThreadCandidateReceiver
+                    if getattr(self, '_verify_launch_ahead', False):
+                        plain_unpack = unpack
+                        slab = self._candidate_slab(capacity, receive_id)
+
+                        def unpack(wire):
+                            candidate_id = slab.upload(wire)
+                            delivery = plain_unpack(wire)
+                            for candidate in delivery.candidates:
+                                if candidate is not None:
+                                    object.__setattr__(candidate, '_launch_ahead_id', candidate_id)
+                            return delivery
+
                     self._jetspec_candidate_receiver = receiver(
                         self.jetspec_mailbox_store, unpack, run_config=self.run_config)
                 buffers = self._jetspec_candidate_receiver.post(f"candidate_payload_{receive_id}")
@@ -163,6 +189,8 @@ class CandidateChannel:
     def _wait_for_chain_candidate_round(self, seq_id, round_id, *, deadline=None):
         """Receive the exact round; the redraft valve never uses the draft deadline."""
         while not self.jetspec_mailbox.has(seq_id=seq_id, round_id=round_id):
+            if self._poll_launch_ahead_candidate():
+                continue
             if deadline is not None:
                 self._poll_jetspec_candidate_receives()
                 if self.jetspec_mailbox.has(seq_id=seq_id, round_id=round_id):
@@ -188,6 +216,8 @@ class CandidateChannel:
         if wait_ms == float("inf"):
             while not all(self.jetspec_mailbox.has(
                     seq_id=seq.seq_id, round_id=seq.jetspec_round) for seq in seqs):
+                if self._poll_launch_ahead_candidate():
+                    continue
                 _, works, buffers = self._jetspec_candidate_receives.pop(0)
                 self._consume_jetspec_candidate_receive(works, buffers)
                 if not self.oracle_anchor:
@@ -211,6 +241,17 @@ class CandidateChannel:
                 return
             time.sleep(0.00005)
 
+    def _poll_launch_ahead_candidate(self):
+        if not getattr(self, '_verify_launch_ahead', False):
+            return False
+        launch = self._verify_stage_runner._launch_ahead
+        if launch.pending is None:
+            return False
+        self._poll_jetspec_candidate_receives()
+        launch.check_wait()
+        time.sleep(0)
+        return True
+
     def adopt_candidate_stream(self, previous):
         """Continue the draft's process-lifetime candidate ids across generate calls.
 
@@ -221,6 +262,11 @@ class CandidateChannel:
         self._jetspec_candidate_receives = previous._jetspec_candidate_receives
         self._jetspec_candidate_receiver = previous._jetspec_candidate_receiver
         self._jetspec_next_receive_id = previous._jetspec_next_receive_id
+        if getattr(self, '_verify_launch_ahead', False):
+            self._launch_ahead_slab = getattr(previous, '_launch_ahead_slab', None)
+            self._pair_candidate_device = getattr(previous, '_pair_candidate_device', None)
+            if self._launch_ahead_slab is not None:
+                self._launch_ahead_slab.resume()
         previous._jetspec_candidate_receives = []
         # The legacy request wire has the same shape: the draft reads request_<id>
         # with a process-lifetime counter, so a restart at 0 would never be read.
@@ -252,10 +298,27 @@ class CandidateChannel:
                     store=self.jetspec_mailbox_store, group=self.jetspec_request_pg,
                     device=self.device, lanes=self.K + 1,
                     hidden=layout.hidden, tap_dtype=layout.tap_dtype,
-                    envelope_bytes=layout.outcome_bytes)
+                    envelope_bytes=layout.outcome_bytes, run_config=self.run_config)
+                if setting(self, 'engine.engine_settings.pair_candidate_device', '0') == '1':
+                    from jetspec.engines.jetspec_plus_plus.draft.live_rows import candidate_wire_numel
+                    from jetspec.engines.jetspec_plus_plus.wire.pair_transport import PairCandidateDeviceTransport
+                    self._pair_candidate_device = PairCandidateDeviceTransport(
+                        store=self.jetspec_mailbox_store, group=self.jetspec_request_pg,
+                        device=self.device, words=candidate_wire_numel(
+                            1, self.jetspec_hyp, branch_count(run_config=self.run_config),
+                            run_config=self.run_config))
+                    self._launch_ahead_slab = self._pair_candidate_device.slab
         else:
             dist.send(torch.tensor([3],dtype=torch.int64,device=self.device),
                       dst=self.draft_runner_rank,group=self.jetspec_request_pg)
+        if getattr(self, '_verify_launch_ahead', False):
+            # The draft can warm in parallel. Its command wait starts after
+            # this rank receives the acknowledgement.
+            launch = self._verify_stage_runner._launch_ahead
+            launch.prewarm(
+                self._candidate_slab(self.max_num_seqs, self._jetspec_next_receive_id),
+                rows=int(setting(self, 'engine.engine_settings.rows_cap', '128')),
+                plan_table=setting(self, 'engine.engine_settings.verify_plan_table', '0') == '1')
         done=torch.empty(1,dtype=torch.int64,device=self.device)
         dist.recv(done,src=self.draft_runner_rank,group=self.jetspec_request_pg)
         if int(done.item())!=1:

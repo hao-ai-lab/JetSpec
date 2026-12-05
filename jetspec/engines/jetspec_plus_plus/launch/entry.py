@@ -127,6 +127,8 @@ def serving_recipe(config, *, root=ROOT):
                         model.get('adapter', {}).get('artifact'), model.get('adapter', {}).get('artifact'))
                     or recipe.get('regime') != 'graphed'):
                 continue
+        if row.get('environment_insert_after'):
+            recipe['environment_insert_after'] = row['environment_insert_after']
         candidates.append(recipe)
     if not candidates:
         raise ValueError(f'no legacy serving metadata for {family} and the resolved model')
@@ -151,8 +153,18 @@ def serving_recipe(config, *, root=ROOT):
         if bundle := release_bundles.get(recipe['drafter_artifact']):
             recipe['bundle_artifact'] = recipe['bundle_name'] = bundle
             recipe['thresholds_sha256'] = model['thresholds_sha256']
-    recipe['environment'] = apply_serving_profile(
-        {**recipe['environment'], **profile_environment(config)}, config)
+    overrides = profile_environment(config)
+    environment = recipe['environment']
+    # Historical records preserve the position of optional environment fields when selected.
+    for field, after in recipe.pop('environment_insert_after', {}).items():
+        if field in overrides:
+            ordered = {}
+            for key, value in environment.items():
+                ordered[key] = value
+                if key == after:
+                    ordered[field] = overrides[field]
+            environment = ordered
+    recipe['environment'] = apply_serving_profile({**environment, **overrides}, config)
     # Current release profiles borrow named metadata, but the method owns their
     # pass cap. Sealed profiles and recipe replays keep their recorded passes.
     release = (config['engine'].get('profile', 'current') == 'current'
@@ -212,8 +224,8 @@ def build_plan(config, *, launch=None, root=ROOT, prompts_root=None, output='rea
 
 
 def resolve_read(names, overrides=(), *, root=ROOT / 'config', prompts_root=None, launch=None, output='read.json',
-                 sequential_prompts=False, cache_root=None, wire_records=None):
-    config = resolve(names, overrides, root=root)
+                 sequential_prompts=False, cache_root=None, wire_records=None, preset_hardware=None):
+    config = resolve(names, overrides, root=root, preset_hardware=preset_hardware)
     plan = build_plan(config, launch=launch, root=Path(root).parent, prompts_root=prompts_root, output=output,
                       sequential_prompts=sequential_prompts, cache_root=cache_root,
                       wire_records=wire_records)

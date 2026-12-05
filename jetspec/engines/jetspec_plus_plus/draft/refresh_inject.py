@@ -4,6 +4,7 @@ from jetspec.engines.jetspec_plus_plus.runtime.kernel_profiles import kernel_ena
 from types import SimpleNamespace
 import os
 
+from jetspec.engines.jetspec_plus_plus.draft import smallm_kn
 import torch
 from jetspec.engines.jetspec_plus_plus.models.target_linear import draft_linear
 
@@ -140,16 +141,16 @@ def project(bucket, hidden, khat, run_config=None):
             num_warps=4, enable_fp_fusion=False)
         from jetspec.engines.jetspec_plus_plus.draft.rows import fused_kernels
         state = fused_kernels().fast_rms_norm(
-            head.fc(prepared), head.hidden_norm.weight, head.hidden_norm.variance_epsilon)
+            smallm_kn.linear(head.fc, prepared), head.hidden_norm.weight, head.hidden_norm.variance_epsilon)
     else:
         flat = torch.arange(context.shape[0], device=context.device)
         visible = (flat % bucket.B < (projected_khat + 1).clamp(max=bucket.B - 1)[flat // bucket.B])
         context = torch.where(visible[:, None], context, torch.zeros_like(context)).to(bucket.dtype)
         if bucket._refresh_mark:
             context = context + head.adapted_position_embedding.weight[1]
-        state = head.hidden_norm(head.fc(context))
+        state = head.hidden_norm(smallm_kn.linear(head.fc, context))
     weight, bias, _, _ = head._refresh_inject_kv
-    return draft_linear(state, weight, bias)
+    return draft_linear(state, smallm_kn.weight_for(weight, state), bias)
 
 
 def commit(bucket, projected, khat, reset, guard=None):

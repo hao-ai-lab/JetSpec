@@ -574,6 +574,9 @@
         "schema": "jetspec.serve_recipe/1",
         "thresholds_sha256": "1fa70faa55a507bb132b46d23b0d340aa400931b428cce81eba5da0fbbe0c964"
       },
+      "environment_insert_after": {
+        "JETSPEC_VERIFY_STAGE_DEVICE": "JETSPEC_VERIFY_STAGE_HOST"
+      },
       "environment": {
         "SSD_EAGER_VERIFY_CAUSAL_N1": "1",
         "JETSPEC_DRAFT_DEADLINE": "1",

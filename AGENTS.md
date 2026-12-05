@@ -62,7 +62,7 @@ The paper is [arXiv 2610.19792](https://arxiv.org/abs/2610.19792). It has three 
   - Qwen3.8-27B: 342.4 tok/s on GSM8K (5.68x) and 367.2 tok/s on MATH-500 (6.20x). DSpark: 249.6 and 279.8 tok/s.
   - Per round, the time beyond verification is 0.61 ms for JetSpec++ and 3.76 ms for DSpark (Qwen3-8B, GSM8K).
 - **Paper, Table 1:** acceptance length on seven benchmarks at verification budgets 16 and 32, temperatures 0 and 1. At budget 16, JetSpec++ averages 8.94 tokens per round at temperature 0, against 6.89 for DSpark.
-- **Release checkpoints, `speedup.py`:** Qwen3-8B on an A100 pair gives 7.56x on MATH-500 (AR 83.2, JetSpec++ 629.3 tok/s). On GSM8K, Qwen3-8B gives 5.78x on A100 and 5.86x on B200; Qwen3.8-27B gives 4.18x on A100 and 3.44x on B200.
+- **Release checkpoints, `speedup.py`:** Qwen3-8B on an A100 pair gives 7.56x on MATH-500 (AR 83.2, JetSpec++ 629.3 tok/s). On GSM8K, Qwen3-8B gives 5.78x on A100 and 5.86x on B200; Qwen3.8-27B gives 4.18x on A100 and 3.44x on B200. The B200 speedups used the graphed AR route.
 - **Token streams:** greedy JetSpec++ output can differ from greedy AR output in bf16. Every divergence checked on MATH-500 (Qwen3-8B and Qwen3.8-27B) is a pair of tokens that are the target's fp32 top 2. The one-token AR kernels and the 16-token verify kernels round differently.
 
 ## JetSpec

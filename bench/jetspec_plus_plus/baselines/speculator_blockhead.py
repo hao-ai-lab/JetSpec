@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import torch
 from jetspec.engines.jetspec_plus_plus.runtime.run_config import RunConfig
 
@@ -30,6 +32,7 @@ class SpeculatorBlockhead(SpeculatorBase):
         max_context: int | None = None,
         max_num_seqs: int = 1,
         run_config=None,
+        target_model_runner=None,
     ):
         super().__init__(lookahead, device)
         self.run_config = run_config if run_config is not None else RunConfig.from_environment({})
@@ -92,6 +95,59 @@ class SpeculatorBlockhead(SpeculatorBase):
                 "blockhead_graph_prefill_extensions",
             ):
                 self.metrics.setdefault(key, 0)
+        self._init_verify_staging(target_model_runner)
+
+    def _init_verify_staging(self, runner) -> None:
+        """Stage N=1 device-verify proposals as the JetSpec speculator does.
+
+        The proposal goes into one pinned host row, which host staging reads. With direct input
+        the row is copied straight into the target's N=1 graph input.
+        """
+        from jetspec.engines.jetspec_plus_plus.serving.settings import setting
+
+        def enabled(field):
+            return setting(self.run_config, "engine.engine_settings." + field, "0") == "1"
+
+        device_round = self.max_num_seqs == 1 and enabled("ssd_verify_device")
+        # The N=1 graph input exists only where the target captured its N=1 verify graphs.
+        graphed = runner is not None and (1, 1) in getattr(runner, "_jetspec_mixed_graphs", {})
+        self._verify_runner = runner
+        self._verify_proposal_host = (
+            torch.empty(1, self.lookahead + 1, dtype=torch.int64, device="cpu",
+                        pin_memory=torch.device(self.device).type == "cuda")
+            if device_round else None)
+        self._verify_stage_host = device_round and enabled("verify_stage_host")
+        self._verify_input_direct = device_round and graphed and enabled("verify_input_direct")
+        self._verify_stage_early = device_round and graphed and enabled("verify_stage_early")
+        self._verify_proposal_target = None
+        from jetspec.methods.baselines.blockhead_graph import StaticBlockheadGraph
+        # The graphed head runs host work inside its draft; other drafters stage before it.
+        self._stage_in_draft = isinstance(self.drafter, StaticBlockheadGraph)
+
+    def _early_verify_stage(self, seq: Sequence) -> dict:
+        """Stage and plan the coming verify early, so that work overlaps this draft."""
+        if not self._verify_stage_early:
+            return {}
+        stage = partial(self._verify_runner.call, "prepare_jetspec_mixed_device", seq, True)
+        if self._stage_in_draft:
+            return {"before_sync": stage}
+        stage()
+        return {}
+
+    def _stage_verify_proposal(self, seq: Sequence, tokens: list[int]) -> torch.Tensor:
+        """Write [recovery, *drafts] once on the host and return the device proposal."""
+        row = self._verify_proposal_host
+        row.numpy()[0] = tokens
+        if self._verify_stage_host:
+            seq._jetspec_verify_proposal_host = row[0]
+        target = self._verify_proposal_target
+        if target is None:
+            # The graph input view and the proposal buffer keep their storage for the read.
+            target = (self._verify_runner.call("jetspec_n1_input_view") if self._verify_input_direct
+                      else torch.empty_like(row, device=self.device))
+            self._verify_proposal_target = target
+        target.copy_(row, non_blocking=True)
+        return target
 
     def prefill(
         self, seqs: list[Sequence], verify_result: VerifyResult
@@ -138,7 +194,8 @@ class SpeculatorBlockhead(SpeculatorBase):
                     [seq.token_ids + [int(seq.recovery_token_id)]],
                     dtype=torch.int64, device=self.device)
                 proposal = self.drafter.propose(
-                    context_ids, self.lookahead, target_hidden=target_hidden)
+                    context_ids, self.lookahead, target_hidden=target_hidden,
+                    **self._early_verify_stage(seq))
                 if proposal.tokens.numel() != self.lookahead:
                     raise ValueError(
                         "block-head proposal width mismatch: "
@@ -148,7 +205,10 @@ class SpeculatorBlockhead(SpeculatorBase):
 
             completion_before = seq.num_completion_tokens
             tokens = [int(seq.recovery_token_id), *draft_tokens]
-            speculations.append(torch.tensor([tokens], dtype=torch.int64, device=self.device))
+            if self._verify_proposal_host is not None:
+                speculations.append(self._stage_verify_proposal(seq, tokens))
+            else:
+                speculations.append(torch.tensor([tokens], dtype=torch.int64, device=self.device))
             logits.append(draft_logits)
             for token in tokens:
                 seq.append_token(token)

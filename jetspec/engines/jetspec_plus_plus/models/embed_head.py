@@ -3,6 +3,7 @@ from torch import nn
 import torch.nn.functional as F
 import torch.distributed as dist
 
+from jetspec.engines.jetspec_plus_plus.models import tp_reduce
 from jetspec.engines.jetspec_plus_plus.models.context import get_context
 
 
@@ -55,7 +56,7 @@ class VocabParallelEmbedding(nn.Module):
         y = F.embedding(x, self.weight)
         if self.tp_size > 1:
             y = mask.unsqueeze(1) * y
-            dist.all_reduce(y, group=self.tp_group)
+            y = tp_reduce.all_reduce(y, self.tp_group)
         # print(f'in vocab parallel embedding, shape of input: {x.shape}, shape of output: {y.shape}') # [nt] -> [nt, D]
         return y
 

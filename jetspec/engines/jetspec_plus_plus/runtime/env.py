@@ -6,7 +6,7 @@ Ranks consume config; compatibility callers supply their values explicitly.
 from __future__ import annotations
 import difflib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 
@@ -34,6 +34,8 @@ class Requires:
     when: tuple = None
     why: str = ""
     always: bool = False
+    # A rule of the N=1 device-verify round; it also holds for block-head device verify.
+    device: bool = False
 
 @dataclass(frozen=True)
 class Refuses:
@@ -166,8 +168,14 @@ def inert_requirements(environ, *, jetspec=True):
         except ValueError:
             pass
     waived = environ.get(_ROWS_WAIVER[0]) == _ROWS_WAIVER[1]
+    # Block-head device verify stages and plans the same N=1 round, with its own device flag.
+    ssd_device = (not jetspec and
+                  _effective(environ, _name('engine', 'engine_settings.ssd_verify_device')) == "1")
     for rule in REQUIREMENTS:
-        if not (jetspec or rule.always):
+        if ssd_device and rule.device:
+            if rule.flag == _name('engine', 'engine_settings.jetspec_verify_device'):
+                rule = replace(rule, flag=_name('engine', 'engine_settings.ssd_verify_device'))
+        elif not (jetspec or rule.always):
             continue
         if rule.name not in environ or (rule.when is not None and environ[rule.name] not in rule.when):
             continue
@@ -225,6 +233,9 @@ def inert_requirements(environ, *, jetspec=True):
             yield rule
 
 
+WIDTH_ONE_KNOBS = ('JETSPEC_VERIFY_W1_TRTLLM_DECODE', 'JETSPEC_TARGET_W1_GEMV', 'JETSPEC_TARGET_W1_PDL')
+
+
 def validate_environment(environ=None, *, jetspec=True, max_num_seqs=1, warn=print,
                          recipe_name=None, resolve_only=False, regime=None):
     """Refuse an environment that would serve something other than what it spells.
@@ -238,9 +249,99 @@ def validate_environment(environ=None, *, jetspec=True, max_num_seqs=1, warn=pri
     environ = {} if environ is None else environ
     refuse_retired(environ)
     problems = []
+    # Block-head verification always submits the full proposal, even at N=1.
+    width_one_device = (environ.get('JETSPEC_VERIFY_DEVICE') == '1' if jetspec else
+                        environ.get('JETSPEC_AR_VERIFY_DEVICE') == '1' and
+                        not environ.get('JETSPEC_BLOCKHEAD') and not environ.get('JETSPEC_SYNC_DRAFTER'))
+    for knob in WIDTH_ONE_KNOBS:
+        if environ.get(knob) == '1':
+            if not width_one_device or max_num_seqs != 1 or regime == 'eager':
+                problems.append(f'{knob} requires the graphed N=1 width-one device route')
+            if environ.get('JETSPEC_VERIFY_CUT_PERSIST8B', '0') != '0':
+                problems.append(f'{knob} conflicts with JETSPEC_VERIFY_CUT_PERSIST8B')
+            if environ.get('SSD_CUDA_ARCH', '10.0') != '10.0':
+                problems.append(f'{knob} requires SM100 hardware')
+            if (environ.get('JETSPEC_TARGET_DTYPE', 'bf16') != 'bf16'
+                    or environ.get('JETSPEC_PRECISION_TARGET', 'bf16') != 'bf16'):
+                problems.append(f'{knob} requires bf16 target dtype and precision')
+    if environ.get('JETSPEC_TARGET_W1_PDL') == '1' and environ.get('TORCHDYNAMO_DISABLE') == '1':
+        problems.append('JETSPEC_TARGET_W1_PDL conflicts with graphed_ar_disable_dynamo (TORCHDYNAMO_DISABLE=1)')
+    if environ.get('JETSPEC_TARGET_W1_PDL') == '1' and (
+            environ.get('JETSPEC_TARGET_W1_GEMV') != '1' or environ.get('JETSPEC_VERIFY_W1_TRTLLM_DECODE') != '1'):
+        problems.append('JETSPEC_TARGET_W1_PDL requires JETSPEC_TARGET_W1_GEMV and JETSPEC_VERIFY_W1_TRTLLM_DECODE')
+    if environ.get(_name('engine', 'engine_settings.chain_fence_free'), '0') == '1':
+        if (environ.get(_name('engine', 'engine_settings.chain_wait_lean'), '0') != '1'
+                or not context_append_enabled(environ)):
+            problems.append('JETSPEC_CHAIN_FENCE_FREE=1 requires JETSPEC_CHAIN_WAIT_LEAN=1 '
+                            'and context KV append')
+    if environ.get(_name('engine', 'engine_settings.chain_wait_lean'), '0') == '1':
+        if (not jetspec or max_num_seqs != 1
+                or environ.get(_name('engine', 'engine_settings.chain_graph')) != 'seg'
+                or any(environ.get(_name('engine', 'engine_settings.' + field), '0') != '1'
+                       for field in ('chain_host_lean', 'chain_post_lean',
+                                     'chain_prepost', 'chain_publish_fused'))):
+            problems.append('JETSPEC_CHAIN_WAIT_LEAN=1 requires the C=1 segmented JetSpec pair, '
+                            'JETSPEC_CHAIN_HOST_LEAN=1, JETSPEC_CHAIN_POST_LEAN=1, '
+                            'JETSPEC_CHAIN_PREPOST=1 and JETSPEC_CHAIN_PUBLISH_FUSED=1')
+        if (environ.get(_name('hardware', 'hardware_settings.rank_device_map')) != '0,1'
+                or any(environ.get(_name('hardware', 'hardware_settings.' + field))
+                       for field in ('shared_gpu_dist', 'draft_split',
+                                     'mps_draft_active_thread_percentage'))
+                or environ.get('CUDA_MPS_PIPE_DIRECTORY') or environ.get('CUDA_MPS_LOG_DIRECTORY')):
+            problems.append('JETSPEC_CHAIN_WAIT_LEAN=1 requires the pair placement (SSD_RANK_DEVICE_MAP=0,1)')
+    if environ.get(_name('engine', 'engine_settings.chain_miss_finish_late'), '0') == '1':
+        if any(environ.get(_name('engine', 'engine_settings.' + field), '0') != '1'
+               for field in ('chain_miss_redraft', 'chain_fence_free')):
+            problems.append('JETSPEC_CHAIN_MISS_FINISH_LATE=1 requires '
+                            'JETSPEC_CHAIN_MISS_REDRAFT=1 and JETSPEC_CHAIN_FENCE_FREE=1')
+    if environ.get(_name('engine', 'engine_settings.chain_bucket_ahead'), '0') == '1':
+        if any(environ.get(_name('engine', 'engine_settings.' + field), '0') != '1'
+               for field in ('chain_fence_free', 'chain_wait_lean')):
+            problems.append('JETSPEC_CHAIN_BUCKET_AHEAD=1 requires '
+                            'JETSPEC_CHAIN_FENCE_FREE=1 and JETSPEC_CHAIN_WAIT_LEAN=1')
+    if environ.get('JETSPEC_VERIFY_OVERLAP_BOOKKEEPING') == '1' and (
+            not jetspec or max_num_seqs != 1 or regime == 'eager'
+            or environ.get('JETSPEC_VERIFY_REFERENCE') == '1'
+            or environ.get('JETSPEC_VERIFY_DEVICE') != '1'
+            or environ.get('JETSPEC_VERIFY_PUBLISH_FIRST') != '1'):
+        problems.append('JETSPEC_VERIFY_OVERLAP_BOOKKEEPING=1 requires the N=1 JetSpec++ '
+                        'graphed pair with device verify and JETSPEC_VERIFY_PUBLISH_FIRST=1')
+    if environ.get('JETSPEC_VERIFY_N1_FASTLOOP') == '1' and (
+            environ.get('JETSPEC_VERIFY_OVERLAP_BOOKKEEPING') != '1'
+            or not jetspec or max_num_seqs != 1 or regime == 'eager'):
+        problems.append('JETSPEC_VERIFY_N1_FASTLOOP=1 requires the N=1 JetSpec++ '
+                        'graphed pair with JETSPEC_VERIFY_OVERLAP_BOOKKEEPING=1')
     from jetspec.engines.jetspec_plus_plus.runtime.profile import assert_uncut
     from jetspec.engines.jetspec_plus_plus.draft.block_geometry import block_width
     width = block_width(environ)
+    if environ.get('JETSPEC_VERIFY_LAUNCH_AHEAD') == '1':
+        required = ('JETSPEC_VERIFY_N1_FASTLOOP', 'JETSPEC_PAIR_OUTCOME_PUSH',
+                    'JETSPEC_CHAIN_MISS_REDRAFT', 'JETSPEC_ROWS', 'JETSPEC_ROWS_FAST')
+        missing = [name for name in required if environ.get(name) != '1']
+        if missing:
+            problems.append('JETSPEC_VERIFY_LAUNCH_AHEAD=1 requires ' +
+                            ', '.join(name + '=1' for name in missing))
+        if (not jetspec or max_num_seqs != 1 or width != 16 or regime == 'eager'
+                or environ.get('JETSPEC_HYBRID_PAIR') == '1'):
+            problems.append('JETSPEC_VERIFY_LAUNCH_AHEAD=1 requires a dense graphed b16 JetSpec++ pair')
+        if environ.get('JETSPEC_PAIR_OUTCOME_PUSH_CHECK') == '1':
+            problems.append('JETSPEC_VERIFY_LAUNCH_AHEAD=1 requires asynchronous pair outcome push')
+    if environ.get('JETSPEC_VERIFY_PLAN_TABLE') == '1' and (
+            not jetspec or environ.get('JETSPEC_VERIFY_LAUNCH_AHEAD') != '1'):
+        problems.append('JETSPEC_VERIFY_PLAN_TABLE=1 requires JETSPEC_VERIFY_LAUNCH_AHEAD=1 on the JetSpec++ pair')
+    if environ.get('JETSPEC_VERIFY_ROUND_LEAN') == '1' and (
+            not jetspec or environ.get('JETSPEC_VERIFY_LAUNCH_AHEAD') != '1'):
+        problems.append('JETSPEC_VERIFY_ROUND_LEAN=1 requires JETSPEC_VERIFY_LAUNCH_AHEAD=1 on the JetSpec++ pair')
+    if environ.get('JETSPEC_PAIR_CANDIDATE_DEVICE') == '1' and (
+            not jetspec or environ.get('JETSPEC_VERIFY_LAUNCH_AHEAD') != '1'
+            or environ.get('SSD_RANK_DEVICE_MAP') != '0,1'):
+        problems.append('JETSPEC_PAIR_CANDIDATE_DEVICE=1 requires the JetSpec++ launch-ahead pair '
+                        'with SSD_RANK_DEVICE_MAP=0,1')
+    if environ.get('JETSPEC_PAIR_REFRESH_WHILE_WAITING') == '1' and (
+            environ.get('JETSPEC_PAIR_CANDIDATE_DEVICE') != '1'
+            or environ.get('JETSPEC_CHAIN_MISS_FINISH_LATE') != '1'):
+        problems.append('JETSPEC_PAIR_REFRESH_WHILE_WAITING=1 requires '
+                        'JETSPEC_PAIR_CANDIDATE_DEVICE=1 and JETSPEC_CHAIN_MISS_FINISH_LATE=1')
     try:
         assert_uncut(environ)
     except ValueError as error:
@@ -460,6 +561,7 @@ def validate_environment(environ=None, *, jetspec=True, max_num_seqs=1, warn=pri
             problems.append("JETSPEC_REFRESH_SWAP=1 requires N=1")
         for name in (_name('engine', 'engine_settings.blockhead_attn_len'), _name('engine', 'engine_settings.blockhead_glue_lean'),
                      _name('engine', 'engine_settings.blockhead_qkv_fused'), _name('engine', 'engine_settings.blockhead_lmhead_kn'),
+                     _name('engine', 'engine_settings.blockhead_markov_fused'),
                      _name('engine', 'engine_settings.blockhead_bench')):
             if environ.get(name) == "1":
                 problems.append(f"{name}=1 requires N=1")

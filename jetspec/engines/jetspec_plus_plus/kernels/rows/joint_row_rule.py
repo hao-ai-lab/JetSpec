@@ -107,6 +107,22 @@ if triton is not None:
 
 
     @triton.jit
+    def _blend_hazard(drafter, q, top, argmax, rejected, k, BLEND_DEC: tl.constexpr,
+                      A: tl.constexpr, B: tl.constexpr, C: tl.constexpr, G: tl.constexpr,
+                      T: tl.constexpr, P: tl.constexpr):
+        drafter = tl.minimum(tl.maximum(drafter, 1.e-6), 1. - 1.e-6)
+        decoder = tl.minimum(tl.maximum(q.to(tl.float64), 1.e-6), 1. - 1.e-6)
+        z = A * (libdevice.log(drafter) - libdevice.log1p(-drafter)) + B * (
+            libdevice.log(decoder) - libdevice.log1p(-decoder)) + C
+        if BLEND_DEC:
+            top = tl.minimum(tl.maximum(top, 1.e-6), 1. - 1.e-6)
+            z = z + G * (argmax == rejected).to(tl.float64) + T * (
+                libdevice.log(top) - libdevice.log1p(-top)) + P * (
+                    (k + 1).to(tl.float64) / 14.)
+        return 1. / (1. + libdevice.exp(-z))
+
+
+    @triton.jit
     def _hazard_finish_tiles(Logits, Draft, Ptop, P64, Pack, Hazard,
                              TileMax, TileId, TileSum,
                              V: tl.constexpr, STRIDE: tl.constexpr, LANES: tl.constexpr,
@@ -128,20 +144,13 @@ if triton is not None:
         selected = tl.load(Logits + k * V + tl.maximum(rejected, 0)).to(tl.float32)
         q = tl.exp(selected - maximum) / denominator
         drafter = tl.load(Ptop + k + 1).to(tl.float64)
-        drafter = tl.minimum(tl.maximum(drafter, 1.e-6), 1. - 1.e-6)
-        decoder = tl.minimum(tl.maximum(q.to(tl.float64), 1.e-6), 1. - 1.e-6)
-        z = A * (libdevice.log(drafter) - libdevice.log1p(-drafter)) + B * (
-            libdevice.log(decoder) - libdevice.log1p(-decoder)) + C
+        top = 0.
         if BLEND_DEC:
             size = tl.load(Pack + k)
             rank = tl.arange(0, 64)
             offer = tl.load(P64 + k * STRIDE + rank, rank < STRIDE, other=-float('inf'))
             top = tl.max(tl.where(rank < size, offer, -float('inf')), 0)
-            top = tl.minimum(tl.maximum(top, 1.e-6), 1. - 1.e-6)
-            z = z + G * (argmax == rejected).to(tl.float64) + T * (
-                libdevice.log(top) - libdevice.log1p(-top)) + P * (
-                    (k + 1).to(tl.float64) / 14.)
-        hazard = 1. / (1. + libdevice.exp(-z))
+        hazard = _blend_hazard(drafter, q, top, argmax, rejected, k, BLEND_DEC, A, B, C, G, T, P)
         tl.store(Hazard + k, hazard.to(tl.int64, bitcast=True))
 
 
@@ -152,13 +161,28 @@ if triton is not None:
               TEMPERATURE: tl.constexpr, HAS_PREVIOUS: tl.constexpr,
               STORE_SCORES: tl.constexpr, FLOOR: tl.constexpr,
               FILL_ZERO: tl.constexpr = False, INTAKE_ERR=None,
-              FOLD_INTAKE: tl.constexpr = False):
+              FOLD_INTAKE: tl.constexpr = False, INLINE: tl.constexpr = False,
+              Logits=0, Ptop=0, Stats=0, Argmax=0, V: tl.constexpr = 0,
+              A: tl.constexpr = 0., B: tl.constexpr = 0., C: tl.constexpr = 0.,
+              G: tl.constexpr = 0., T: tl.constexpr = 0., P: tl.constexpr = 0.):
         pair_count: tl.constexpr = LANES * 32
         order_bits: tl.constexpr = 9 if LANES == 16 else 10
         k = tl.arange(0, LANES)
         rank = tl.arange(0, 32)
         flat = tl.arange(0, pair_count)
-        x = tl.load(Hazard + k, k < LANES - 1, other=0).to(tl.float64, bitcast=True)
+        if INLINE:
+            rejected = tl.load(Draft + k, k < LANES - 1, other=0)
+            maximum = tl.load(Stats + k)
+            total = tl.load(Stats + LANES + k)
+            winner = tl.load(Argmax + k)
+            value = tl.load(Logits + k * V + tl.maximum(rejected, 0)).to(tl.float32)
+            q = tl.exp(value - maximum) / total
+            prior = tl.load(Ptop + k + 1, k < LANES - 1, other=0.).to(tl.float64)
+            # T5 emits offers in descending probability order.
+            top = tl.load(P64 + k * STRIDE, tl.load(Pack + k) > 0, other=-float('inf'))
+            x = _blend_hazard(prior, q, top, winner, rejected, k, True, A, B, C, G, T, P)
+        else:
+            x = tl.load(Hazard + k, k < LANES - 1, other=0).to(tl.float64, bitcast=True)
         x = tl.where(k < LANES - 1, x, 1.)
         # All prefix products are float64, as in the torch reference.
         cumulative = tl.cumprod(x, 0)
@@ -169,8 +193,11 @@ if triton is not None:
         scoring_mass = tl.where(miss, (k == 0).to(tl.float64), mass)
         probability = tl.load(P64 + k[:, None] * STRIDE + rank[None, :])
         # Triton has no mixed fp64/fp32 pow: make the constexpr exponent an fp64 scalar.
-        scaled = libdevice.pow(tl.maximum(probability, 1.e-300),
-                               tl.full((), 1. / TEMPERATURE, tl.float64))
+        if INLINE and TEMPERATURE == 1.:
+            scaled = tl.maximum(probability, 1.e-300)
+        else:
+            scaled = libdevice.pow(tl.maximum(probability, 1.e-300),
+                                   tl.full((), 1. / TEMPERATURE, tl.float64))
         anchor = scaled / tl.maximum(tl.sum(scaled, 1)[:, None], 1.e-300)
         score = libdevice.nearbyint(scoring_mass[:, None] * anchor * 4294967296.) / 4294967296.
         score_flat = tl.reshape(score, (pair_count,))
@@ -187,19 +214,27 @@ if triton is not None:
         # row-major tie order used by torch.argsort(stable=True).
         score_word = (score_flat * 4294967296.).to(tl.int64)
         composite = (score_word << order_bits) | (pair_count - 1 - flat).to(tl.int64)
-        ordered = tl.sort(composite, descending=True)
-        index = pair_count - 1 - (ordered & (pair_count - 1)).to(tl.int32)
-        chosen = tl.gather(passed, index, 0)
-        if FLOOR > 0:
-            valid_positive = ((score > 0.) | FILL_ZERO) & (rank[None, :] < size[:, None]) & (
-                ~miss | (k[:, None] == 0))
-            positive = tl.gather(tl.reshape(valid_positive, (pair_count,)), index, 0)
-            chosen = chosen | (positive & (tl.cumsum(positive.to(tl.int32), 0) <= FLOOR))
-            requested = tl.sum(chosen.to(tl.int32), 0)
-        position = tl.cumsum(chosen.to(tl.int32), 0) - 1
         slot = tl.arange(0, R)
-        selected = tl.min(tl.where(chosen[None, :] & (position[None, :] == slot[:, None]),
-                                   index[None, :], pair_count), 1)
+        if INLINE:
+            # Passing and floor filling both select prefixes of the eligible list.
+            positive = (score > 0.) & (rank[None, :] < size[:, None]) & (~miss | (k[:, None] == 0))
+            eligible = tl.reshape(positive, (pair_count,))
+            requested = tl.maximum(requested, tl.minimum(FLOOR, tl.sum(eligible.to(tl.int32), 0)))
+            best = tl.topk(tl.where(eligible, composite, -1), R)
+            selected = tl.where(slot < requested, pair_count - 1 - (best & (pair_count - 1)), pair_count)
+        else:
+            ordered = tl.sort(composite, descending=True)
+            index = pair_count - 1 - (ordered & (pair_count - 1)).to(tl.int32)
+            chosen = tl.gather(passed, index, 0)
+            if FLOOR > 0:
+                valid_positive = ((score > 0.) | FILL_ZERO) & (rank[None, :] < size[:, None]) & (
+                    ~miss | (k[:, None] == 0))
+                positive = tl.gather(tl.reshape(valid_positive, (pair_count,)), index, 0)
+                chosen = chosen | (positive & (tl.cumsum(positive.to(tl.int32), 0) <= FLOOR))
+                requested = tl.sum(chosen.to(tl.int32), 0)
+            position = tl.cumsum(chosen.to(tl.int32), 0) - 1
+            selected = tl.min(tl.where(chosen[None, :] & (position[None, :] == slot[:, None]),
+                                       index[None, :], pair_count), 1)
         found = selected < pair_count
         selected_k = selected // 32
         token = tl.load(IDs + selected_k * STRIDE + selected % 32, found, other=-1)
@@ -300,7 +335,15 @@ def _cache_rows_k3(draft_ids, offers_ids, offers_p64, offers_pack, dec_logits,
     stride = offers_p64.shape[1]
     stats = out.get('select_stats') if (kernel_value('draft_fuse_t4', '0') == '2'
                                       or kernel_enabled('draft_fuse_t5', '1')) else None
-    if stats is not None:
+    inline = (out.get('select_bound', False) and stats is not None and blend_dec
+              and not fill_zero and lanes == 16 and R == 4 and stride == 49)
+    if inline:
+        args = dict(INLINE=True, Logits=dec_logits, Ptop=p_top1_prev, Stats=stats,
+                    Argmax=out['select_argmax'], V=dec_logits.shape[1],
+                    **dict(zip(('A', 'B', 'C', 'G', 'T', 'P'), constants)))
+    else:
+        args = {}
+    if stats is not None and not inline:
         # Unit T4 level 2: the select kernel's unfiltered max, argmax and sum-exp replace
         # the two hazard scans; the finish reads them as one part per row.
         _hazard_finish_tiles[(lanes - 1,)](
@@ -308,7 +351,7 @@ def _cache_rows_k3(draft_ids, offers_ids, offers_p64, offers_pack, dec_logits,
             hazard, stats[0], out['select_argmax'], stats[1], dec_logits.shape[1], stride,
             lanes, blend_dec, *constants, 1, 2,
             num_warps=8, enable_fp_fusion=False)
-    elif kernel_enabled('k3_hazard_split', '1'):
+    elif not inline and kernel_enabled('k3_hazard_split', '1'):
         vocab = dec_logits.shape[1]
         block_v = 4096
         parts = triton.cdiv(vocab, block_v)
@@ -327,7 +370,7 @@ def _cache_rows_k3(draft_ids, offers_ids, offers_p64, offers_pack, dec_logits,
             hazard, tile_max, tile_id, tile_sum, vocab, stride, lanes, blend_dec,
             *constants, parts, triton.next_power_of_2(parts),
             num_warps=8, enable_fp_fusion=False)
-    else:
+    elif not inline:
         _hazard[(lanes - 1,)](
             dec_logits, draft_ids, p_top1_prev, offers_p64, offers_pack,
             hazard, dec_logits.shape[1], stride, lanes,
@@ -340,6 +383,7 @@ def _cache_rows_k3(draft_ids, offers_ids, offers_p64, offers_pack, dec_logits,
         scores if scores is not None else hazard,
         R, lanes, stride, temperature, previous_mass16 is not None,
         scores is not None, floor, fill_zero,
+        **args,
         **(dict(INTAKE_ERR=out['_t14_intake_err'], FOLD_INTAKE=True)
            if '_t14_intake_err' in out else {}),
         num_warps=8, enable_fp_fusion=False)

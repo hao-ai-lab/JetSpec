@@ -18,6 +18,7 @@ from jetspec.engines.jetspec_plus_plus.draft.state import ChainRngTable
 from jetspec.engines.jetspec_plus_plus.draft.publish import ChainPublisher
 from jetspec.engines.jetspec_plus_plus.runtime.env import context_append_enabled
 from jetspec.engines.jetspec_plus_plus.runtime.pass_labels import chain_labels
+from jetspec.engines.jetspec_plus_plus.runtime.read_log import write_log_line
 
 
 def seed_front_from_admission(front, sequence, decoder, thresholds, dataset, run_config=None):
@@ -192,7 +193,7 @@ def reseed_served_graph(graph, *, initial_ids, initial_taps, candidate, blocks,
     if timing:
         if initial_ids.is_cuda:
             torch.cuda.synchronize(initial_ids.device)
-        print(f"A29_ADMIT2 reseed_ms={(time.perf_counter() - start) * 1000:.3f}", flush=True)
+        write_log_line(f"A29_ADMIT2 reseed_ms={(time.perf_counter() - start) * 1000:.3f}")
 
 
 def stage_admission_rows(rows, state, blocks, candidate, *, row_cap, run_config=None):
@@ -235,8 +236,9 @@ def stage_admission_rows(rows, state, blocks, candidate, *, row_cap, run_config=
         if timing:
             if bank.is_cuda:
                 torch.cuda.synchronize(bank.device)
-            print(f"A29_ADMIT2 decoder_prefix_ms={prefix_ms:.3f} "
-                  f"rows_stage_ms={(time.perf_counter() - start) * 1000:.3f}", flush=True)
+            write_log_line(
+                f"A29_ADMIT2 decoder_prefix_ms={prefix_ms:.3f} "
+                f"rows_stage_ms={(time.perf_counter() - start) * 1000:.3f}")
         return bank, tau
     for index, block in live:
         rows.stage([state], [block], run_config=run_config)
@@ -252,8 +254,9 @@ def stage_admission_rows(rows, state, blocks, candidate, *, row_cap, run_config=
     if timing:
         if bank.is_cuda:
             torch.cuda.synchronize(bank.device)
-        print(f"A29_ADMIT2 decoder_prefix_ms={prefix_ms:.3f} "
-              f"rows_stage_ms={(time.perf_counter() - start) * 1000:.3f}", flush=True)
+        write_log_line(
+            f"A29_ADMIT2 decoder_prefix_ms={prefix_ms:.3f} "
+            f"rows_stage_ms={(time.perf_counter() - start) * 1000:.3f}")
     return bank, tau
 
 
@@ -294,8 +297,9 @@ def _stage_admission_rows_fast(rows, state, live, *, row_cap, timing, run_config
         stamp()
         rows_ms, prefix_ms, bank_ms = ((after - before) * 1000 for before, after
                                                 in zip(stamps, stamps[1:]))
-        print(f"A29_ADMIT2 decoder_prefix_ms={prefix_ms:.3f} "
-              f"rows_stage_ms={rows_ms + bank_ms:.3f}", flush=True)
+        write_log_line(
+            f"A29_ADMIT2 decoder_prefix_ms={prefix_ms:.3f} "
+            f"rows_stage_ms={rows_ms + bank_ms:.3f}")
     return bank, tau
 
 
@@ -412,6 +416,36 @@ def named_chain_state_tensors(buffers, rows):
 
 
 
+def refresh_swap_runs(run_config):
+    """The served entry builds a RefreshSwap (B1r refreshes): the swap is on and the schedule is not a states-only R0."""
+    from jetspec.engines.jetspec_plus_plus.draft.config import setting
+    from jetspec.engines.jetspec_plus_plus.runtime.profile import FIXED_CONFIGS
+    from jetspec.engines.jetspec_plus_plus.runtime.profile import states_only
+    from jetspec.engines.jetspec_plus_plus.draft.chain.refresh_swap import refresh_swap_enabled
+    fixed_config = setting(run_config, 'method.method_settings.chain_fixed_config')
+    return refresh_swap_enabled(run_config=run_config) and not (
+        states_only(run_config=run_config) and fixed_config in FIXED_CONFIGS and fixed_config.endswith('-R0'))
+
+
+def qualify_select_bound(run_config, decoder, buffers, key):
+    """draft_select_bound at the served entry: one qualification for both halves (refresh_swap.select_bound_reason,
+    which the 60-row refresh binding calls too) on the served config, and the key's one TRIM line."""
+    from jetspec.engines.jetspec_plus_plus.draft.config import setting
+    if setting(run_config, 'engine.engine_settings.draft_select_bound', '0') != '1':
+        return
+    from jetspec.engines.jetspec_plus_plus.draft.chain.refresh_swap import select_bound_reason
+    reason = select_bound_reason(decoder, buffers['dec_logits'], key.lanes, key.R,
+                                 refresh_runs=refresh_swap_runs(run_config), run_config=run_config)
+    if reason is None:
+        if setting(run_config, 'engine.engine_settings.draft_select_bound_b1r_only', '0') == '1':
+            write_log_line('TRIM_ENGAGED setting=draft_select_bound site=B1r')
+        else:
+            buffers['select_bound'] = True
+            write_log_line('TRIM_ENGAGED setting=draft_select_bound site=A_inc,B1r')
+    else:
+        write_log_line(f'TRIM_DECLINED setting=draft_select_bound reason={reason}')
+
+
 def build_served_entry(key: ChainKey, *, rows, tokens, tap_store, row_ring,
                        thresholds, dataset, tau_table, temperature,
                        hypotheses: int, wire_row_cap: int, admission=None,
@@ -459,6 +493,7 @@ def build_served_entry(key: ChainKey, *, rows, tokens, tap_store, row_ring,
         if kernel_value('draft_fuse_sel', '0') in ('2', '3'):
             buffers["select_totals"] = torch.zeros((key.lanes, 256), dtype=torch.int32,
                                                    device=drafter.device)
+    qualify_select_bound(run_config, decoder, buffers, key)
     tap_dtype = front.taps.dtype
     tap_bytes = front.taps.numel() * front.taps.element_size()
     if getattr(front, "hybrid_recurrent", None) is None:
@@ -518,13 +553,10 @@ def build_served_entry(key: ChainKey, *, rows, tokens, tap_store, row_ring,
     T_ref = ((key.R * rng_words(key.lanes) + 15) // 16) * 16
     swap = None
     fixed_config = setting(run_config, 'method.method_settings.chain_fixed_config')
-    from jetspec.engines.jetspec_plus_plus.runtime.profile import FIXED_CONFIGS
     from jetspec.engines.jetspec_plus_plus.runtime.profile import enabled as profile_enabled
     from jetspec.engines.jetspec_plus_plus.runtime.profile import states_only
-    from jetspec.engines.jetspec_plus_plus.draft.chain.refresh_swap import refresh_swap_enabled
     # A states-only R0 schedule has no refresh and needs no swap/pin state.
-    if refresh_swap_enabled(run_config=run_config) and not (states_only(run_config=run_config) and fixed_config in FIXED_CONFIGS
-                                       and fixed_config.endswith('-R0')):
+    if refresh_swap_runs(run_config):
         # serving JETSPEC_REFRESH_SWAP: the decoder's refresh swap inside B1r (default off)
         from jetspec.engines.jetspec_plus_plus.draft.chain.refresh_swap import RefreshSwap
         from jetspec.engines.jetspec_plus_plus.draft.chain.refresh_swap import check_regime

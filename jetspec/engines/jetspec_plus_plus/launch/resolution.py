@@ -57,8 +57,10 @@ def _concurrency_rows(config, overrides):
     return config
 
 
-def resolve(names, overrides=(), *, root=ROOT / 'config'):
-    overrides = tuple(overrides)
+def resolve(names, overrides=(), *, root=ROOT / 'config', preset_hardware=None):
+    from .draft_settings import expand_engine_preset
+    preset_name = names['engine']
+    names, overrides, preset_arch = expand_engine_preset(names, tuple(overrides), root, preset_hardware=preset_hardware)
     config = _concurrency_rows(compose(root, names, overrides), overrides)
     require_training_schemas(config)
     settings = config['method'].get('method_settings', {})
@@ -66,6 +68,13 @@ def resolve(names, overrides=(), *, root=ROOT / 'config'):
         if key in settings:
             raise ValueError(f'method.method_settings.{key} is supported by the offline reader only')
     validate(config, schemas())
+    if preset_arch is not None:
+        hardware = config['hardware']
+        gpu_arch = {'a100': '8.0', 'b200': '10.0', 'gb200': '10.0'}.get(hardware['gpu'])
+        arch = hardware.get('hardware_settings', {}).get('cuda_arch') or gpu_arch
+        if gpu_arch != preset_arch or arch != preset_arch:
+            raise ValueError(f'{preset_name} requires CUDA architecture {preset_arch} on a qualified GPU, '
+                             f"got {hardware['gpu']} with {arch}")
     from jetspec.engines.jetspec_plus_plus.runtime.launch_env import execution_settings, release_recipe
     recipe = release_recipe(config)
     if recipe is not None:

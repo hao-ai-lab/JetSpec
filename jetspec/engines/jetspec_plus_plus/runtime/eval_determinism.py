@@ -10,6 +10,7 @@ import json
 import os
 from jetspec.engines.jetspec_plus_plus.runtime.config_values import config_values
 from jetspec.engines.jetspec_plus_plus.runtime.launch_env import environment_name
+from jetspec.engines.jetspec_plus_plus.runtime.read_log import write_log_line
 
 COMPILER_FLAGS = ('max_autotune', 'max_autotune_gemm', 'max_autotune_pointwise',
                   'coordinate_descent_tuning')
@@ -76,5 +77,5 @@ def install(rank, *, run_config=None):
 
     fixed._jetspec_compiler_pin = True
     heuristics.CachingAutotuner.run = fixed
-    print('EVAL_DETERMINISM_POLICY ' + json.dumps(policy, sort_keys=True), flush=True)
+    write_log_line('EVAL_DETERMINISM_POLICY ' + json.dumps(policy, sort_keys=True))
     return True

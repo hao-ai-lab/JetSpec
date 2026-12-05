@@ -1,6 +1,7 @@
 """Reduce Table 3 reads with the original EOS-stopped yardstick."""
 from statistics import mean
 from bench.jetspec_plus_plus.analysis.eos_stop import compute_eos_stopped, stop_lengths, round_is_miss
+from jetspec.engines.jetspec_plus_plus.runtime.round_timing import VERIFY_DEVICE_FIELDS
 import base64
 import json
 import zlib
@@ -20,15 +21,31 @@ def unpack(payload, width=None):
 
 def lite_targets(metrics):
     result = {}
+    device = {}
     for payload in metrics.get('anatomy_lite', []):
-        for row in unpack(payload):
+        rows = unpack(payload)
+        spans = payload.get('target_verify_device', [None] * len(rows))
+        prelaunched = payload.get('target_verify_prelaunched', [False] * len(rows))
+        assert len(spans) == len(prelaunched) == len(rows), 'ANATOMY_LITE_DEVICE_ALIGNMENT'
+        for row, span, ahead in zip(rows, spans, prelaunched):
             key = tuple(row[:2])
             assert key not in result, 'ANATOMY_LITE_DUPLICATE'
             assert row[10] is not None, 'ANATOMY_LITE_GPU_MISSING'
             assert row[2] <= row[5] <= row[6] <= row[9], 'ANATOMY_LITE_CLOCK_ORDER'
-            assert 0 <= row[10] <= (row[9]-row[2])/1e6 + .1, 'ANATOMY_LITE_GPU_RANGE'
+            start = row[2]
+            if ahead:
+                previous = result.get((row[0], row[1] - 1))
+                assert previous is not None and span is not None, 'ANATOMY_LITE_PRELAUNCH_ALIGNMENT'
+                start = previous[2]
+            assert 0 <= row[10] <= (row[9]-start)/1e6 + .1, 'ANATOMY_LITE_GPU_RANGE'
             result[key] = row
-    return result
+            if span is not None:
+                assert len(span) == len(VERIFY_DEVICE_FIELDS), 'ANATOMY_LITE_DEVICE_WIDTH'
+                shared, tail, total = span
+                assert row[10] <= shared and tail >= 0, 'ANATOMY_LITE_DEVICE_RANGE'
+                assert abs(shared + tail - total) <= 2e-6, 'ANATOMY_LITE_DEVICE_SUM'
+                device[key] = dict(zip(VERIFY_DEVICE_FIELDS, span))
+    return result, device
 
 
 def percentile(values, q):
@@ -136,7 +153,7 @@ def per_prompt(method, outputs, metrics, populations, original_indices, tokens, 
     """Exclude each prompt's prefill; retain full cost of the EOS-containing round."""
     source = 'jetspec_round_records' if method == 'jetspecpp' else 'blockhead_round_records'
     records = metrics.get(source, []) if method != 'ar' else []
-    targets = lite_targets(metrics)
+    targets, verify_device = lite_targets(metrics)
     target_seqs = list(dict.fromkeys(key[0] for key in targets))
     draft_rows = unpack(chain_lite, width=7) if chain_lite else []
     drafts = {tuple(row[:2]): row for row in draft_rows}
@@ -246,6 +263,10 @@ def per_prompt(method, outputs, metrics, populations, original_indices, tokens, 
                 row['verify_host_ms_values'] = [(t[6]-t[5])/1e6 for t in timed]
                 row['paper_verify_host_ms_values'] = list(row['verify_host_ms_values'])
             row['verify_gpu_ms_values'] = [t[10] for t in timed]
+            if verify_device:
+                for field in VERIFY_DEVICE_FIELDS:
+                    row[f'{field}_values'] = [verify_device.get((seq_id, pos), {}).get(field)
+                                              for pos in range(len(timed))]
             row['verify_host_minus_gpu_ms_values'] = [v-t[10] for v,t in zip(paper_verify,timed)]
             row['intake_wait_ms_values'] = [(t[4]-t[3])/1e6 for t in timed]
             row['outcome_publish_ms_values'] = [(t[8]-t[7])/1e6 for t in timed]

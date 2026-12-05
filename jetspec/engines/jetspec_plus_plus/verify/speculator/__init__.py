@@ -81,6 +81,8 @@ class SpeculatorAsync(RequestChannel, RoundRecords, CandidateChannel, ChainRedra
         "_reference_host_select": 'reference_host_select',
         "_reference_tap_prepare": 'reference_tap_prepare',
         "_verify_publish_first": 'engine.engine_settings.verify_publish_first',
+        "_verify_launch_ahead": 'engine.engine_settings.verify_launch_ahead',
+        "_verify_round_lean": 'engine.engine_settings.verify_round_lean',
         "_verify_device_enabled": 'engine.engine_settings.jetspec_verify_device',
         "_verify_stage_host_enabled": 'engine.engine_settings.verify_stage_host',
         "_verify_stage_early_enabled": 'engine.engine_settings.verify_stage_early',
@@ -456,13 +458,15 @@ class SpeculatorAsync(RequestChannel, RoundRecords, CandidateChannel, ChainRedra
                 print(f"{sep}\n", flush=True)
 
             eagle = verify_result.eagle_acts is not None
-            (
-                speculations_tokens,
-                logits_q,
-                cache_hits,
-                jetspec_verify_mask,
-                jetspec_decisions,
-            ) = self._speculation_request(seqs, eagle)
+            launch = (self._verify_stage_runner._launch_ahead
+                      if getattr(self, '_verify_launch_ahead', False) else None)
+            try:
+                (speculations_tokens, logits_q, cache_hits, jetspec_verify_mask,
+                 jetspec_decisions) = self._speculation_request(seqs, eagle)
+            except Exception:
+                if launch is not None:
+                    launch.cancel()
+                raise
 
             # Build speculations using pre-allocated buffers (avoids torch.tensor(device=cuda) sync)
             B = len(seqs)
@@ -470,19 +474,24 @@ class SpeculatorAsync(RequestChannel, RoundRecords, CandidateChannel, ChainRedra
                 self._recovery_buf = torch.empty(B, dtype=torch.int64, device=self.device)
                 self._speculations_buf = torch.empty(B, self.K + 1, dtype=torch.int64, device=self.device)
             lean_select = self.jetspec and isinstance(speculations_tokens, list)
-            if not lean_select:
+            prelaunched = launch is not None and launch.pending is not None
+            skip_host_stage = prelaunched and getattr(self, '_verify_round_lean', False)
+            if not lean_select and not skip_host_stage:
                 _rec_cpu = torch.tensor([seq.recovery_token_id for seq in seqs], dtype=torch.int64)
             if self.jetspec:
-                if lean_select:
-                    row = self._jetspec_proposal_host[0].numpy()
-                    row[0] = seqs[0].recovery_token_id
-                    row[1:] = speculations_tokens[0]
-                else:
-                    self._jetspec_proposal_host[:, 0].copy_(_rec_cpu)
-                    self._jetspec_proposal_host[:, 1:].copy_(speculations_tokens)
+                if not skip_host_stage:
+                    if lean_select:
+                        row = self._jetspec_proposal_host[0].numpy()
+                        row[0] = seqs[0].recovery_token_id
+                        row[1:] = speculations_tokens[0]
+                    else:
+                        self._jetspec_proposal_host[:, 0].copy_(_rec_cpu)
+                        self._jetspec_proposal_host[:, 1:].copy_(speculations_tokens)
                 direct = (B == 1 and self._verify_input_direct_enabled and
                           self._verify_device_enabled)
-                if direct:
+                if prelaunched:
+                    speculations = self._verify_stage_runner._jetspec_mixed_vars['input_ids'].view(1, -1)
+                elif direct:
                     if self._verify_stage_runner is None:
                         raise RuntimeError("direct verify input lacks target runner")
                     if self._verify_input_view_enabled:
@@ -509,8 +518,9 @@ class SpeculatorAsync(RequestChannel, RoundRecords, CandidateChannel, ChainRedra
                 self._recovery_buf.copy_(_rec_cpu, non_blocking=True)
                 self._speculations_buf[:, 0] = self._recovery_buf
                 self._speculations_buf[:, 1:] = speculations_tokens
-            if not (self.jetspec and B == 1 and self._verify_input_direct_enabled and
-                    self._verify_device_enabled):
+            if (not prelaunched
+                    and not (self.jetspec and B == 1 and self._verify_input_direct_enabled
+                             and self._verify_device_enabled)):
                 speculations = self._speculations_buf
 
             for i, seq in enumerate(seqs):
@@ -780,7 +790,11 @@ class SpeculatorAsync(RequestChannel, RoundRecords, CandidateChannel, ChainRedra
                     if self._verify_stage_runner is None:
                         raise RuntimeError("early verify stage lacks target runner")
                     self._verify_stage_runner.call("prepare_jetspec_mixed_device", seqs[0], True)
+                timing = getattr(self, '_anatomy_lite', None)
+                intake_start = time.monotonic_ns() if timing is not None else None
                 self._wait_for_jetspec_candidates(seqs)
+                if timing is not None:
+                    timing.observe('candidate_intake_ns', time.monotonic_ns() - intake_start)
                 candidate_sets = [
                     self.jetspec_mailbox.take(
                         seq_id=seq.seq_id,
@@ -869,6 +883,7 @@ class SpeculatorAsync(RequestChannel, RoundRecords, CandidateChannel, ChainRedra
                 if setting(self, 'engine.engine_settings.chain_tail_trace', '0') == '1':
                     print(f"MAILBOX_ID side=verify event=select seq={seq.seq_id} round={seq.jetspec_round} branch={decision.kind} ar={len(decision.drafts) == 0}", flush=True)
                 fallback = None
+                selected_set = candidate_set
                 if self.miss_redraft and seq.jetspec_round > 0 and (
                         decision.kind != 'hit' or self.miss_redraft_force):
                     # The draft rank saw the same miss in this round's request and publishes one
@@ -900,6 +915,7 @@ class SpeculatorAsync(RequestChannel, RoundRecords, CandidateChannel, ChainRedra
                     fallback = dict(fallback=True, fallback_wait_ms=(time.perf_counter() - waited) * 1000,
                                     fallback_first_kind=decision.kind)
                     selected_candidate_ids = fallback_ids
+                    selected_set = fallback_set
                     selected_guess = selected_candidate_ids[0]
                     decision = type(decision)(decision.kind, fallback_decision.drafts)
                 redraft_info = getattr(self, "_chain_redraft_info", None)
@@ -941,19 +957,34 @@ class SpeculatorAsync(RequestChannel, RoundRecords, CandidateChannel, ChainRedra
                     tokens[i] = (decision.drafts if isinstance(decision.drafts, list)
                                  else decision.drafts.tolist() if lean_select else decision.drafts)
                     verify_mask[i] = 1
+                if getattr(self, '_verify_launch_ahead', False):
+                    launch = self._verify_stage_runner._launch_ahead
+                    candidate_id = getattr(selected_set, '_launch_ahead_id', None)
+                    if candidate_id is None:
+                        raise RuntimeError('VERIFY_LAUNCH_AHEAD candidate has no slab version')
+                    seq._jetspec_candidate_id = candidate_id
+                    launch.verify_selection(seq, candidate_id,
+                        [int(seq.recovery_token_id), *map(int, tokens[i])])
+                    if getattr(self, '_verify_round_lean', False):
+                        self._launch_ahead_retire_id = candidate_id
+                    else:
+                        self._launch_ahead_slab.release_through(candidate_id)
                 self._jetspec_previous_round_ar[int(seq.seq_id)] = not bool(
                     draft_count
                 )
-                self.metrics[(self._verify_decision_metric_keys[decision.kind]
-                              if list_select and not reference_select else f"jetspec_{decision.kind}_count")] += 1
+                metric_key = (self._verify_decision_metric_keys[decision.kind]
+                              if list_select and not reference_select else f"jetspec_{decision.kind}_count")
                 rounds = (
                     self.jetspec_counters.hit
                     + self.jetspec_counters.miss
                     + self.jetspec_counters.late
                 )
-                self.metrics["jetspec_late_fraction"] = (
-                    self.jetspec_counters.late / rounds if rounds else 0.0
-                )
+                fraction = self.jetspec_counters.late / rounds if rounds else 0.0
+                if getattr(self, '_defer_bookkeeping_hook', None) is not None:
+                    self._pending_jetspec_decision_metrics = (metric_key, fraction)
+                else:
+                    self.metrics[metric_key] += 1
+                    self.metrics['jetspec_late_fraction'] = fraction
                 if B == 1 and verify_device and getattr(self, "_verify_record_late", False):
                     record_args = (seq, candidate_set, true_k, decision.kind, selected_guess,
                                    selected_candidate_ids, candidate_kind, previous_round_ar,
