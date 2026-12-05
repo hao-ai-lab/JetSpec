@@ -170,8 +170,6 @@ class _LogicalRoundBuffers:
         self._qq_bias = {}
         self._dummy = {}
         self._cu = {}
-        self._node_offsets = {}
-        self._slot_stage = {}
 
     def logical_bind(self):
         return self.slot_rows, self.starts, self.lens
@@ -181,26 +179,6 @@ class _LogicalRoundBuffers:
         self.lens.zero_()
         self.seq_lens_k.zero_()
         self.slots.zero_()
-
-    def node_offsets(self, B: int):
-        B = int(B)
-        offs = self._node_offsets.get(B)
-        if offs is None:
-            offs = torch.arange(B, device=self.device, dtype=torch.long) % self.block_size
-            self._node_offsets[B] = offs
-        return offs
-
-    def stage_slots(self, wlen: int, node_blks: torch.Tensor, B: int):
-        B = int(B)
-        offs = self.node_offsets(B)
-        slot_stage = self._slot_stage.get(B)
-        if slot_stage is None:
-            slot_stage = torch.empty((B,), dtype=torch.long, device=self.device)
-            self._slot_stage[B] = slot_stage
-        slot_stage.copy_(node_blks[:B])
-        slot_stage.mul_(self.block_size)
-        slot_stage.add_(offs)
-        self.slots[:, wlen:wlen + B].copy_(slot_stage.view(1, B))
 
     def fill_lengths(self, wlen: int, past_len: int, B: int):
         self.lens.fill_(int(wlen) + int(B))
@@ -788,32 +766,25 @@ class JetSpecEngine:
             reserve_prompt_len = tree_session["prompt_capacity"] if session else prompt_len
             should_reserve = (not session) or session_is_new
             if logical_kv:
-                # L5 no-gather: to keep the accepted path device-resident, the engine
-                # does not pull path_t to host to selectively release rejected round
-                # blocks. Instead, transient logical round blocks stay leased until the
-                # decode cache drops/resets, so the POOL must be sized for every round's
-                # block-aligned reservation — while
-                # the kernel-visible block-table WIDTH keeps today's (much smaller)
-                # prompt + max_new + Bmax bound (it drives the dynamo guard + graph
-                # staging and must not inflate with the pool). freeze_pool() turns any
-                # later silent `_grow_pool` (a torch.cat = pool relocation under live
-                # CUDA graphs) into a loud error.
-                # Pool = the prefix (per-layer ids, via total_tokens) + logical round
-                # reservations as LAYER-SHARED ids. `reserve_logical_slots` hands every
-                # layer the same block ids; sizing this through total_tokens would
-                # multiply it by num_layers. Width keeps the kernel-visible bound.
+                # each tree position keeps a pool slot across rounds, at commit the accepted nodes keep theirs
+                # and their positions take new ones, so the next tree writes over the rejected slots
+                # slots shared by all layers: one per committed token, plus one tree at the largest bucket
+                # (tree extension can go past Bmax), on top of the prefix blocks
+                # the block-table width stays prompt + max_new + Bmax, freeze_pool() makes any later pool growth an error
+                Bcap = Bmax
+                if extend_kwargs is not None:
+                    Bcap = _bucket_for_n(budget + int(extend_kwargs.get("ext_budget", D)))
+                nslots = Bcap + sp.max_new_tokens + commit_slack
+                nblocks = (nslots + self.block_size - 1) // self.block_size
                 if should_reserve:
-                    logical_round_blocks = (Bmax + self.block_size - 1) // self.block_size
                     cache.reserve_capacity(
                         reserve_prompt_len,
                         block_table_tokens=reserve_prompt_len + sp.max_new_tokens + Bmax,
-                        extra_shared_blocks=(
-                            (sp.max_new_tokens + commit_slack) * logical_round_blocks + 1
-                        ),
+                        extra_shared_blocks=nblocks + 1,
                     )
                     cache.freeze_pool()
                 nlayers_lk = self.model.config.num_hidden_layers
-                max_slots = sp.max_new_tokens + commit_slack + Bmax
+                max_slots = sp.max_new_tokens + commit_slack + Bcap
                 # Address-stable for the decode: graphs/compiled calls read these in
                 # place (the pools' "REUSED IN PLACE" contract); the engine mutates
                 # them between replays. Window = committed-after-prompt + this round's
@@ -836,6 +807,14 @@ class JetSpecEngine:
                 # Pool tensors are round-invariant after reserve_capacity/freeze_pool.
                 k_pools0 = [cache.pool(i)[0] for i in range(nlayers_lk)]
                 v_pools0 = [cache.pool(i)[1] for i in range(nlayers_lk)]
+                slot_ids = cache.allocate(nblocks)
+                free_slot = (slot_ids.unsqueeze(-1) * self.block_size
+                             + torch.arange(self.block_size, device=self.device)).reshape(-1)
+                # slot of each tree position, the first Bcap free slots to start
+                node_slot = free_slot[:Bcap].clone()
+                slot_blk = torch.empty_like(node_slot)
+                slot_off = torch.empty_like(node_slot)
+                slot_ptr = Bcap
             else:
                 if should_reserve:
                     cache.reserve_capacity(reserve_prompt_len + sp.max_new_tokens + Bmax)
@@ -973,9 +952,11 @@ class JetSpecEngine:
                         # covers committed + in-flight nodes (the fork's
                         # persisted_len + qlen pattern). Block tables stay the frozen
                         # prefill ones (values ignored for window positions).
-                        nb_lk, _round_blocks = cache.reserve_logical_slots(B)
-                        offs = round_bufs.node_offsets(B)
-                        round_bufs.stage_slots(wlen, nb_lk, B)
+                        assert B <= Bcap
+                        torch.div(node_slot[:B], self.block_size, rounding_mode="floor", out=slot_blk[:B])
+                        torch.remainder(node_slot[:B], self.block_size, out=slot_off[:B])
+                        nb_lk, offs = slot_blk[:B], slot_off[:B]
+                        round_bufs.slots[:, wlen:wlen + B].copy_(node_slot[:B].view(1, B))
                         node_blks = [nb_lk] * len(bts0)   # layer-shared ids, one row
                         node_offs = [offs] * len(bts0)
                         bts = bts0
@@ -1020,7 +1001,7 @@ class JetSpecEngine:
                                 B, seq_step_b, cos, sin, bts, cu, slk,
                                 qq_bias_b, node_blks, node_offs, N,
                                 static_block_tables=logical_kv,
-                                static_node_offs=logical_kv,
+                                static_node_offs=False,
                                 static_cu=logical_kv)
                         else:
                             logits, new_hidden = stack(
@@ -1040,7 +1021,7 @@ class JetSpecEngine:
                                 B, seq_step_b, cos, sin, bts, cu, slk,
                                 qq_bias_b, node_blks, node_offs, N,
                                 static_block_tables=logical_kv,
-                                static_node_offs=logical_kv,
+                                static_node_offs=False,
                                 static_cu=logical_kv)
                         else:
                             logits = self.compiled_verify(
@@ -1111,8 +1092,10 @@ class JetSpecEngine:
                 kept = round_bufs.slots[:, wlen + path_t]
                 kept_len = int(kept.shape[1])
                 round_bufs.slots[:, wlen:wlen + kept_len] = kept
-                # No host path ids here: rejected logical blocks stay leased until the
-                # decode cache is dropped/reset. The reservation above bounds this leak.
+                # accepted nodes keep their slots, their tree positions take new ones
+                node_slot[path_t] = free_slot[slot_ptr:slot_ptr + kept_len]
+                slot_ptr += kept_len
+                assert slot_ptr <= nslots   # host ints, no sync
                 wlen += kept_len
             else:
                 # GATHER: keep prefix + accepted path (root + accepted nodes); drop the

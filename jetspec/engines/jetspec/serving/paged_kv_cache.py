@@ -199,7 +199,7 @@ class PagedKVCache(Cache):
 
         `extra_shared_blocks` adds block IDS that are NOT multiplied by num_layers:
         the logical-KV round/retained blocks are layer-shared (one id serves every
-        layer's pool tensor — see `reserve_logical_slots`), so sizing them through
+        layer's pool tensor), so sizing them through
         `total_tokens` would over-reserve ~num_layers-fold (the G2 OOM)."""
         if not self._is_single_seq or self._num_heads is None:
             return
@@ -457,42 +457,6 @@ class PagedKVCache(Cache):
         self._touch(seq_id)
         seq_lens_k = torch.tensor([past_len + n_nodes], device=dev, dtype=torch.int32)
         return block_tables, node_blks, node_offs, seq_lens_k
-
-    def reserve_logical_slots(self, n_nodes: int) -> tuple[torch.Tensor, list[int]]:
-        """Reserve block-aligned, LAYER-SHARED physical slots for a logical-KV round.
-
-        Unlike `reserve_tree_slots`, this does not extend block tables, does not
-        incref blocks, and does not update `_seq_filled`: the engine owns these
-        transient round blocks and releases rejected block groups explicitly.
-
-        LAYER-SHARED is load-bearing for memory: every layer writes the SAME block
-        ids (each in its own pool tensor — no conflict; per-layer ids are only
-        needed by append/gather's independent per-layer fill states, which this
-        path bypasses). A block id's bytes exist in every layer's pool tensor, so
-        per-layer ids would multiply the retained-block id count — and therefore
-        the no-compaction pool reservation — by num_layers (~36x): O(gen_len *
-        layers^2) bytes ≈ 174 GB at max_new=2048, the G2 OOM. Shared ids keep it
-        O(gen_len * layers) ≈ a few GB. Returns (node_blks (n_nodes,) GPU,
-        round_blocks list[m] host ids shared by all layers)."""
-        dev = self.device
-        m = self._blocks_for(n_nodes)
-        round_blocks = [int(b) for b in self.allocate(m).tolist()] if m else []
-        node_blks = torch.tensor(round_blocks, device=dev, dtype=torch.long) \
-            .repeat_interleave(self._block_size)[:n_nodes]
-        return node_blks, round_blocks
-
-    def release_round_blocks(self, round_blocks: list[int], freed_idx: list[int]) -> None:
-        """Return rejected logical-KV round blocks directly to the free pool."""
-        freed = []
-        for idx in freed_idx:
-            if idx < 0 or idx >= len(round_blocks):
-                raise IndexError(f"freed_idx {idx} out of range for {len(round_blocks)} blocks")
-            block_id = int(round_blocks[idx])
-            if block_id in self._block_refcounts:
-                raise RuntimeError(f"logical round block {block_id} was unexpectedly refcounted")
-            if block_id not in self._free_blocks:
-                freed.append(block_id)
-        self._free_blocks = sorted(set(self._free_blocks).union(freed))
 
     def prefix_block_tables(self, width: int, seq_id: Optional[int] = None) -> list[torch.Tensor]:
         """Frozen prefill block tables, right-padded to `width` columns per layer."""
