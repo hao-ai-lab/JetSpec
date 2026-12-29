@@ -56,12 +56,16 @@ import torch.nn.functional as F
 from jetspec.engines.jetspec.kernels.paged_tree_attn_op import paged_tree_attn  # noqa: F401  (registers jetspec::paged_tree_attn)
 
 
-def _is_fused(modules, weight):
-    # true if each module weight is still its slice of the fused weight
+def _is_fused(modules, weight, bias_ptrs):
+    # true if each module still uses its fused weight and bias slices
+    if len(modules) != len(bias_ptrs):
+        return False
     off = 0
-    for module in modules:
+    for module, bias_ptr in zip(modules, bias_ptrs):
         n = module.weight.shape[0]
         if off + n > weight.shape[0] or module.weight.data_ptr() != weight[off:off + n].data_ptr():
+            return False
+        if (module.bias.data_ptr() if module.bias is not None else None) != bias_ptr:
             return False
         off += n
     return off == weight.shape[0]
@@ -70,8 +74,8 @@ def _is_fused(modules, weight):
 def _cat_linear_params(modules):
     """Fuse the projections once, the separate weights become views of the fused tensor"""
     cached = getattr(modules[0], "_fused", None)
-    if cached is not None and _is_fused(modules, cached[0]):
-        return cached
+    if cached is not None and _is_fused(modules, cached[0], cached[2]):
+        return cached[:2]
     weight = torch.cat([module.weight.detach() for module in modules], dim=0).contiguous()
     biases = [module.bias for module in modules]
     if all(b is None for b in biases):
@@ -88,6 +92,8 @@ def _cat_linear_params(modules):
             else:
                 bias_parts.append(b.detach())
         bias = torch.cat(bias_parts, dim=0).contiguous()
+    # Load and place the model before building stacks with these views.
+    # A later move or reload requires new stacks and graph captures.
     off = 0
     for module in modules:
         n = module.weight.shape[0]
@@ -95,7 +101,8 @@ def _cat_linear_params(modules):
         if module.bias is not None:
             module.bias = torch.nn.Parameter(bias[off:off + n], requires_grad=False)
         off += n
-    modules[0]._fused = (weight, bias)
+    bias_ptrs = tuple(module.bias.data_ptr() if module.bias is not None else None for module in modules)
+    modules[0]._fused = (weight, bias, bias_ptrs)
     return weight, bias
 
 
