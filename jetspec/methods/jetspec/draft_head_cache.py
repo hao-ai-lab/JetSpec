@@ -2,7 +2,7 @@
 
 import torch
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
-from jetspec.methods.jetspec.draft_head import rotate_half
+from jetspec.methods.jetspec.draft_head import eager_attention_forward, rotate_half
 
 
 def rope(x, cos, sin):
@@ -11,9 +11,10 @@ def rope(x, cos, sin):
 
 
 class CachedGraphedDraftHead:
-    def __init__(self, graphed, chunk=64):
+    def __init__(self, graphed, chunk=64, *, append_only_context=False):
         # graphed: the GraphedDraftHead it replaces, we reuse its head, buckets, mask and positions
         # chunk: number of context tokens projected per replay of the projection graph
+        # append_only_context: caller must reset_cache before every request and only append rows
         self.c = graphed.compiled
         self.head = self.c.head
         self.target = self.c.target
@@ -21,7 +22,9 @@ class CachedGraphedDraftHead:
         self.draft_shift = self.c.draft_shift
         self.device = self.c.device
         self.dtype = self.c.dtype
-        self.attn = ALL_ATTENTION_FUNCTIONS[self.head.config._attn_implementation]
+        backend = self.head.config._attn_implementation
+        self.attn = eager_attention_forward if backend == "eager" else ALL_ATTENTION_FUNCTIONS[backend]
+        self.append_only_context = append_only_context
 
         L = len(self.head.layers)
         Hkv = self.head.config.num_key_value_heads
@@ -104,10 +107,11 @@ class CachedGraphedDraftHead:
             torch.cuda.synchronize()
 
             # own pool, so a replay never writes over the block graph outputs
-            self.proj_graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(self.proj_graph):
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
                 self._project_and_store()
             torch.cuda.synchronize()
+            self.proj_graph = g
 
         # the rows of th past n keep old values, dst sends them to the trash row
         self.th[:, :n].copy_(target_hidden[:, start:start + n])
@@ -190,16 +194,15 @@ class CachedGraphedDraftHead:
 
     @torch.inference_mode()
     def __call__(self, context_ids, target_hidden, depth, fill_tokens=None, **kwargs):
-        # target_hidden: (1, real, Dt), append-only within a generate
+        # target_hidden: (1, real, Dt)
         real = target_hidden.shape[1]
-
-        # a shorter context is a new generate, the cache starts over
-        if real < self.cached:
-            self.cached = 0
 
         # past cmax, index_copy_ would write outside K
         if real > self.cmax:
-            raise ValueError(f"context {real} > cmax {self.cmax}")
+            raise ValueError(f"cached draft head context length {real} exceeds the maximum of {self.cmax}")
+
+        if not self.append_only_context or real < self.cached:
+            self.cached = 0
 
         # project the new context rows, one chunk per replay
         while self.cached < real:

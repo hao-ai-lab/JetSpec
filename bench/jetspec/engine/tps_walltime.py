@@ -147,6 +147,7 @@ def _rank_details(values: list[float], device: str, world_size: int):
 def _build_drafter(head, eng: JetSpecEngine, block_size: int, target_layer_ids,
                    drafter: str = "eager"):
     """eager = per-round head forward; compiled = torch.compile per ctx bucket;
+    cached = CUDA-graph replay with append-only context K/V across rounds;
     graphed = CUDA-graph replay per ctx bucket. graphed is the production headline
     config — at bs=1 the tree round is host-launch-bound, so replaying the draft-head
     forward as a CUDA graph (instead of an eager per-round forward) is ~2x."""
@@ -155,7 +156,7 @@ def _build_drafter(head, eng: JetSpecEngine, block_size: int, target_layer_ids,
             head, target=eng.model, block_size=block_size,
             target_layer_ids=target_layer_ids, draft_shift=False,
         )
-        return CachedGraphedDraftHead(graphed)
+        return CachedGraphedDraftHead(graphed, append_only_context=True)
     if drafter == "graphed":
         return GraphedDraftHead(
             head, target=eng.model, block_size=block_size,
@@ -197,6 +198,7 @@ def main():
     ap.add_argument("--algo", default="accum_logp")
     ap.add_argument("--drafter", default="eager", choices=["eager", "compiled", "graphed", "cached"],
                     help="graphed = CUDA-graph draft head (the production headline config); "
+                         "cached = CUDA-graph draft head with context K/V reuse within each request; "
                          "eager is correct but ~2x slower at bs=1 (host-launch-bound)")
     ap.add_argument("--session", action="store_true",
                     help="reuse tree and CUDA-graphed AR pools and graphs across prompts")
