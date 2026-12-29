@@ -255,11 +255,11 @@ def _kernel_paged_tree_attn(
             S += qq_bias
 
         m_j = tl.maximum(M, tl.max(S, axis=1))
-        m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
+        m_safe = tl.where(m_j > float("-inf"), m_j, 0.0)
 
-        P = tl.exp(S - m_j[:, None])
+        P = tl.exp(S - m_safe[:, None])
         l_j = tl.sum(P, axis=1)
-        alpha = tl.exp(M - m_j)
+        alpha = tl.exp(M - m_safe)
 
         acc = acc * alpha[:, None]
         L = L * alpha + l_j
@@ -315,25 +315,26 @@ def _kernel_merge(
     output_stride_1: tl.int64,
     num_query_heads: tl.constexpr,
     HEAD_SIZE: tl.constexpr,
+    HEAD_SIZE_PADDED: tl.constexpr,
     SPLITS: tl.constexpr,
     BS: tl.constexpr,
 ):
     t = tl.program_id(0)
     h = tl.program_id(1)
     split = tl.arange(0, BS)
-    dim = tl.arange(0, HEAD_SIZE)
+    dim = tl.arange(0, HEAD_SIZE_PADDED)
 
     offset = (split * total_q + t) * num_query_heads + h
     m = tl.load(part_m_ptr + offset, mask=split < SPLITS, other=float("-inf"))
     l = tl.load(part_l_ptr + offset, mask=split < SPLITS, other=0.0)
 
-    acc = tl.load(part_out_ptr + offset[:, None] * HEAD_SIZE + dim[None, :], mask=split[:, None] < SPLITS, other=0.0)
+    acc = tl.load(part_out_ptr + offset[:, None] * HEAD_SIZE + dim[None, :], mask=(split[:, None] < SPLITS) & (dim[None, :] < HEAD_SIZE), other=0.0)
 
     max_m = tl.max(m, 0)
     w = tl.exp(m - max_m)
     total = tl.sum(w * l, 0)
     res = tl.sum(w[:, None] * acc, 0)
-    tl.store((output_ptr + t * output_stride_0) + h * output_stride_1 + dim, res / total)
+    tl.store((output_ptr + t * output_stride_0) + h * output_stride_1 + dim, res / total, mask=dim < HEAD_SIZE)
 
 
 def paged_tree_attn(
@@ -363,6 +364,9 @@ def paged_tree_attn(
     ``logical_kv_slots`` optionally remaps a contiguous per-seq key range
     ``[logical_kv_starts[s], logical_kv_starts[s] + logical_kv_lens[s])`` to
     absolute physical pool slots; ``None`` keeps the legacy block-table path."""
+    if num_splits < 1:
+        raise ValueError("num_splits must be at least 1")
+
     total_q, num_query_heads, head_size = q.shape
     num_seqs = seq_lens_k.shape[0]
 
@@ -453,6 +457,7 @@ def paged_tree_attn(
             output_stride_1=out.stride(1),
             num_query_heads=num_query_heads,
             HEAD_SIZE=head_size,
+            HEAD_SIZE_PADDED=triton.next_power_of_2(head_size),
             SPLITS=num_splits,
             BS=triton.next_power_of_2(num_splits),
         )
