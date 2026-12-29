@@ -770,7 +770,7 @@ class JetSpecEngine:
                 # and their positions take new ones, so the next tree writes over the rejected slots
                 # slots shared by all layers: one per committed token, plus one tree at the largest bucket
                 # (tree extension can go past Bmax), on top of the prefix blocks
-                # the block-table width stays prompt + max_new + Bmax, freeze_pool() makes any later pool growth an error
+                # the block-table width is prompt + max_new + Bcap, freeze_pool() makes any later pool growth an error
                 Bcap = Bmax
                 if extend_kwargs is not None:
                     Bcap = _bucket_for_n(budget + int(extend_kwargs.get("ext_budget", D)))
@@ -779,7 +779,7 @@ class JetSpecEngine:
                 if should_reserve:
                     cache.reserve_capacity(
                         reserve_prompt_len,
-                        block_table_tokens=reserve_prompt_len + sp.max_new_tokens + Bmax,
+                        block_table_tokens=reserve_prompt_len + sp.max_new_tokens + Bcap,
                         extra_shared_blocks=nblocks + 1,
                     )
                     cache.freeze_pool()
