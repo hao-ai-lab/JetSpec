@@ -46,7 +46,8 @@ if triton is not None:
     def _stats(LOGITS, REJECTED, COPY, PARTS, WINNERS, HIST,
                V: tl.constexpr, C: tl.constexpr, TILE: tl.constexpr,
                WRITE_COPY: tl.constexpr, TOTAL1=0, COUNTER=0,
-               ATOMIC: tl.constexpr = False, COMPACT: tl.constexpr = 0):
+               ATOMIC: tl.constexpr = False, COMPACT: tl.constexpr = 0,
+               HISTOGRAM: tl.constexpr = True):
         row, chunk = tl.program_id(0), tl.program_id(1)
         col = chunk * TILE + tl.arange(0, TILE)
         inside = col < V
@@ -72,18 +73,19 @@ if triton is not None:
         tl.store(part + 2, kept_top)
         tl.store(part + 3, kept_total)
         tl.store(WINNERS + row * C + chunk, winner)
-        # Radix pass 0 on the BF16 logit keys, as decoder_select._radix_hist.
-        bins = (_bf16_key(raw) >> 8) & 255
-        counts = tl.histogram(bins, 256, mask=live)
-        if ATOMIC:
-            slot = tl.arange(0, 256)
-            tl.atomic_add(HIST + row * 256 + slot, counts, counts > 0, sem='relaxed')
-            if chunk == 0:
-                tl.store(TOTAL1 + row * 256 + slot, 0)
-                if COMPACT:
-                    tl.store(COUNTER + row, 0)
-        else:
-            tl.store(HIST + (row * C + chunk) * 256 + tl.arange(0, 256), counts)
+        if HISTOGRAM:
+            # Radix pass 0 on the BF16 logit keys, as decoder_select._radix_hist.
+            bins = (_bf16_key(raw) >> 8) & 255
+            counts = tl.histogram(bins, 256, mask=live)
+            if ATOMIC:
+                slot = tl.arange(0, 256)
+                tl.atomic_add(HIST + row * 256 + slot, counts, counts > 0, sem='relaxed')
+                if chunk == 0:
+                    tl.store(TOTAL1 + row * 256 + slot, 0)
+                    if COMPACT:
+                        tl.store(COUNTER + row, 0)
+            else:
+                tl.store(HIST + (row * C + chunk) * 256 + tl.arange(0, 256), counts)
 
     @triton.jit
     def _stats_finish(PARTS, WINNERS, TOTAL, PREFIX, REJECTED, TOP1, STATS, ARGMAX,

@@ -26,6 +26,7 @@ from __future__ import annotations
 import os
 from types import SimpleNamespace
 
+from jetspec.engines.jetspec_plus_plus.draft import smallm_kn
 import torch
 from jetspec.engines.jetspec_plus_plus.models.target_linear import draft_linear, draft_mm, draft_precision
 
@@ -319,14 +320,14 @@ class CompactRowHead(torch.nn.Module):
             residual = hidden
             if hasattr(attn, '_fused_qkv'):
                 weight, bias, widths = attn._fused_qkv
-                qp, kp, vp = draft_linear(normalized, weight, bias).split(widths, dim=-1)
+                qp, kp, vp = draft_linear(normalized, smallm_kn.weight_for(weight, normalized), bias).split(widths, dim=-1)
                 projected_kv = (kp, vp.contiguous())
             else:
                 qp, projected_kv = attn.q_proj(normalized), None
             q_rotary_into(fused, qp, attn, cos, sin, queries, token_map)
             kv_rotary_into_slots(fused, attn, normalized, cos, sin, cache, slots, projected_kv)
             output = base.wrapper.run(queries, cache).index_select(0, token_map)
-            update = attn.o_proj(output.reshape(hidden.shape[0], -1))
+            update = smallm_kn.linear(attn.o_proj, output.reshape(hidden.shape[0], -1))
             if layer.drafter_mlp:
                 normalized, hidden = fused.fast_add_rms_norm(
                     update, residual, layer.post_attention_layernorm.weight,

@@ -12,6 +12,17 @@ from jetspec.engines.jetspec_plus_plus.runtime.launch_env import ENV_FIELDS, ser
 
 _SCHEMAS = dict(zip(CATEGORIES, (METHOD_SCHEMA, MODEL_SCHEMA, ENGINE_SCHEMA,
                                 HARDWARE_SCHEMA, BENCHMARK_SCHEMA)))
+# Omitted opt-ins are off in both old and new launch overlays.
+_OPTIONAL_OVERLAY_FIELDS = {
+    'engine.engine_settings.chain_segment_events',
+    'engine.engine_settings.draft_host_fast',
+    'engine.engine_settings.draft_mlp_tail',
+    'engine.engine_settings.verify_w1_trtllm_decode',
+    'engine.engine_settings.target_w1_gemv',
+    'engine.engine_settings.target_w1_pdl',
+    'engine.engine_settings.draft_select_bound_b1r_only',
+    'engine.engine_settings.pair_refresh_while_waiting',
+}
 # Compatibility fill-only bindings for callers of from_config(launch_environment=...).
 # Live children use the complete launch_overlay, whose values take launcher precedence.
 LAUNCH_WRITTEN = (
@@ -134,7 +145,8 @@ def launch_overlay(environment):
     if unknown:
         raise ValueError(f'launch_overlay names without a config binding: {sorted(unknown)}')
     values.setdefault('CUBLAS_WORKSPACE_CONFIG', '')
-    return {path: values.get(name) for name, path in bindings.items()}
+    return {path: values.get(name) for name, path in bindings.items()
+            if path not in _OPTIONAL_OVERLAY_FIELDS or name in values}
 
 
 def config_environment(config):
@@ -218,7 +230,7 @@ class RunConfig:
         if not isinstance(overlay, Mapping):
             raise ValueError('missing launch_overlay section')
         unknown = overlay.keys() - bindings.keys() - {_dotted(path) for path in BATCH_DEFAULTS}
-        missing = bindings.keys() - overlay.keys()
+        missing = bindings.keys() - overlay.keys() - _OPTIONAL_OVERLAY_FIELDS
         if unknown:
             raise ValueError(f'launch_overlay keys without a RunConfig binding: {sorted(unknown)}')
         if missing:

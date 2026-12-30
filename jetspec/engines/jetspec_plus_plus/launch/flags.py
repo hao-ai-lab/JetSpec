@@ -58,7 +58,7 @@ def serve_parser():
     result = _parser(description=__doc__)
     _argument(result, 'model', choices=MODELS)
     _argument(result, 'schedule', choices=SCHEDULES, help='J/R schedule, or ar for the autoregressive baseline; defaults to the fastest measured one')
-    _argument(result, 'engine', choices=ENGINES, default='fast', help='fast (CUDA graphs)')
+    _argument(result, 'engine', choices=ENGINES, default='fast', help='fast (CUDA graphs), or fast-host for host verify staging')
     for role in ('target', 'drafter', 'adapter', 'heads-bundle', 'target-release', 'host-values'):
         _argument(result, role, default=os.environ.get('JSPP_' + role.upper().replace('-', '_')))
     _argument(result, 'prompts-json', required=True)

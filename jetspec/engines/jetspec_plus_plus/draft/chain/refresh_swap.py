@@ -26,11 +26,14 @@ no swap object.
 from __future__ import annotations
 
 from jetspec.engines.jetspec_plus_plus.runtime.kernel_profiles import kernel_enabled, kernel_value
+from jetspec.engines.jetspec_plus_plus.runtime.read_log import write_log_line
 
+from functools import partial
 import os
 
 import torch
 from jetspec.engines.jetspec_plus_plus.draft.method.passes import j0_fill
+from jetspec.engines.jetspec_plus_plus.models.config import setting
 
 try:
     import triton
@@ -135,6 +138,63 @@ def allocate_compact(rows, slots, vocab, device):
     outputs = tuple(torch.empty((rows, slots), device=device, dtype=dtype)
                     for dtype in (torch.long, torch.long, torch.bool))
     return partials, outputs
+
+
+def select_bound_profile_reason():
+    """Check the decoder selection profile used by the tuned refresh projection."""
+    if not (kernel_enabled('draft_fuse_t5', '1') and kernel_value('draft_fuse_sel', '0') == '3'
+            and kernel_enabled('decoder_select_radix', '1') and kernel_enabled('anchor_select_fused', '1')):
+        return 'requires_t5_compact_radix'
+    return None
+
+
+def _compact_device_matches(like, run_config):
+    from jetspec.engines.jetspec_plus_plus.kernels.decoder.compact_head import SUPPORTED_CAPABILITIES
+    capability = torch.cuda.get_device_capability(like.device)
+    arch = config_values(run_config).get('hardware.hardware_settings.cuda_arch')
+    return capability in SUPPORTED_CAPABILITIES and (
+        arch is None or arch == '.'.join(map(str, capability)))
+
+
+def select_bound_reason(decoder, like, lanes, R, *, refresh_runs, run_config):
+    """Check the configured head and device before binding the wide refresh reduction."""
+    from jetspec.engines.jetspec_plus_plus.kernels.decoder.compact_head import WIDE_REFRESH_SHAPES
+    weight = decoder.lm_head.weight
+    values = config_values(run_config)
+    configured_lanes = values.get('method.method_settings.block_size_read')
+    spec = decoder.spec
+    if (not like.is_cuda or like.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16
+            or (configured_lanes is not None and lanes != int(configured_lanes))
+            or spec is None or tuple(weight.shape) != (spec.vocab_size, spec.hidden_size)
+            or hasattr(weight, '_draft_vocab') or not _compact_device_matches(like, run_config)
+            or (values.get('engine.engine_settings.precision_lm_head') or 'bf16') != 'bf16'):
+        return 'requires_configured_bf16_head'
+    if (R, lanes) not in WIDE_REFRESH_SHAPES:
+        return 'requires_wide_refresh_shape'
+    if (not refresh_runs or getattr(decoder, '_uses_shipped_state', False)
+            or not kernel_enabled('refresh_swap_lean', '1')):
+        return 'requires_refresh_swap_compact'  # the refresh half binds only on this path (refresh_window_state)
+    if (values.get('engine.engine_settings.decoder_refresh_head_gemm') or '0') != '1':
+        return 'requires_refresh_head_gemm'  # the refresh half's compact_gemm
+    return select_bound_profile_reason()
+
+
+def bind_compact_head(decoder, like, rows, *, lanes=None):
+    """Choose the projection for a fixed number of compact refresh rows (rows = R x (lanes - 1))."""
+    weight = decoder.lm_head.weight
+    if (rows <= 120 and like.is_cuda and like.dtype == weight.dtype == torch.bfloat16
+            and _compact_device_matches(like, decoder.run_config)
+            and setting(decoder.run_config, 'engine', 'engine_settings.decoder_refresh_head_gemm', '0') == '1'
+            and setting(decoder.run_config, 'engine', 'engine_settings.precision_lm_head', 'bf16') == 'bf16'
+            and not hasattr(weight, '_draft_vocab')):
+        from jetspec.engines.jetspec_plus_plus.kernels.decoder.compact_head import compact_gemm
+        if (lanes is not None and lanes > 1 and rows % (lanes - 1) == 0
+                and setting(decoder.run_config, 'engine', 'engine_settings.draft_select_bound', '0') == '1'
+                and select_bound_reason(decoder, like, lanes, rows // (lanes - 1), refresh_runs=True,
+                                        run_config=decoder.run_config) is None):
+            return partial(compact_gemm, decoder._chain_lm_head, wide_tiles=True)
+        return partial(compact_gemm, decoder._chain_lm_head)
+    return compact_head
 
 
 def compact_head(hidden, weight, ids, storage=None, *, persistent=False):
@@ -266,11 +326,11 @@ class RefreshSwap:
         """Default-off per-key audit, emitted only when the serving worker exits."""
         import json
         count = int(self.check_rounds.item())
-        print('SWAP_LEAN_CHECK ' + json.dumps(dict(
+        write_log_line('SWAP_LEAN_CHECK ' + json.dumps(dict(
             bucket=self.window['bucket'], rows=self.pin_slot.numel(), rounds=count,
             mismatches=self.check_errors.cpu().tolist(),
             fields=['khat_used', 'slot', 'swapped_token', 'apply', 'unused_alternative'],
-            records=self.check_records[:min(count, 512)].cpu().tolist())), flush=True)
+            records=self.check_records[:min(count, 512)].cpu().tolist())))
 
     def tensors(self):
         """The mutable state, for the chain's buffers (T0 shadow checkpoint and recording)."""

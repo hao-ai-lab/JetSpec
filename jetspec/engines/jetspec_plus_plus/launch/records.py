@@ -1,33 +1,49 @@
 """Structured copies of the markers still printed by legacy serving reads."""
+from collections import Counter
 import json
 import math
 from pathlib import Path
 from statistics import mean, median
 
 from jetspec.engines.jetspec_plus_plus.runtime.launch_env import environment_name
+from jetspec.engines.jetspec_plus_plus.runtime.read_log import (
+    MALFORMED_LATE_ROW, decode_record, phase_lines,
+)
 
-MARKERS = ('CHAIN_ROUND', 'CHAIN_FALLBACK', 'EVAL_ROUND', 'RUN_MANIFEST',
-           'SERVE_READ_PHASE_START', 'SERVE_READ_PHASE_END')
+_PROJECTED_JSON_MARKERS = ('CHAIN_ROUND', 'CHAIN_FALLBACK', 'EVAL_ROUND')
+_OTHER_JSON_MARKERS = ('W320_DEADLINE', 'CHAIN_SEGMENT_EVENTS', 'EVAL_DRAFT_TIMING')
+MARKERS = (*_PROJECTED_JSON_MARKERS, 'RUN_MANIFEST', 'SERVE_READ_PHASE_START', 'SERVE_READ_PHASE_END')
+_JSON_MARKERS = frozenset(_PROJECTED_JSON_MARKERS + _OTHER_JSON_MARKERS)
 
 
-def read_fields(condition, stdout, config_read=None):
+def read_fields(condition, stdout, config_read=None, *, draft_metrics=None):
     fields = {marker: [] for marker in MARKERS}
     fields['RESOLVED_CONDITION'] = condition
-    for line in stdout.splitlines():
-        for marker in MARKERS:
+    malformed = Counter()
+    for line, _, in_measurement, after_measured in phase_lines(stdout):
+        for marker in (*MARKERS, *_OTHER_JSON_MARKERS):
             position = line.find(marker + ' ')
             if position < 0:
                 continue
             payload = line[position + len(marker) + 1:]
             try:
-                value, _ = json.JSONDecoder().raw_decode(payload)
+                value = decode_record(payload, after_measured=after_measured and marker in _JSON_MARKERS)
             except ValueError:
+                if in_measurement and marker in _JSON_MARKERS:
+                    raise
                 value = payload
-            fields[marker].append(value)
+            if value is MALFORMED_LATE_ROW:
+                malformed[marker] += 1
+            elif marker in fields:
+                fields[marker].append(value)
             break
+    if malformed:
+        fields['malformed_late_rows'] = dict(malformed)
     if config_read is not None:
         fields.update(config=config_read['config'], canonical_json=config_read['canonical_json'],
                       config_sha256=config_read['config_sha256'])
+    if draft_metrics is not None and 'EVAL_DRAFT_TIMING ' in stdout:
+        fields['EVAL_DRAFT_TIMING'] = _draft_timing_records(stdout, draft_metrics=draft_metrics)
     return fields
 
 
@@ -379,7 +395,30 @@ def aligned_round_ms(raw):
     return values
 
 
-def anatomy(raw, *, log=None):
+def _draft_timing_records(log, *, draft_metrics=None):
+    late_seq_ids = ({row['seq_id'] for row in draft_metrics['jetspec_round_records']}
+                    if draft_metrics is not None else ())
+    records = []
+    seen = set()
+    for line, _, in_measurement, after_measured in phase_lines(log):
+        if 'EVAL_DRAFT_TIMING ' not in line:
+            continue
+        if not in_measurement and not (after_measured and late_seq_ids):
+            continue
+        row = decode_record(line.split('EVAL_DRAFT_TIMING ', 1)[1], after_measured=after_measured)
+        if row is MALFORMED_LATE_ROW:
+            continue
+        if row['seq_id'] >= 0:
+            # Eval times include unused proposals. The measured sequence identifies
+            # its late records even when no verifier decision names that proposal.
+            key = row['seq_id'], row['round']
+            if in_measurement or (row['seq_id'] in late_seq_ids and key not in seen):
+                records.append(row)
+                seen.add(key)
+    return records
+
+
+def anatomy(raw, *, log=None, draft_timings=None):
     metrics = raw['metrics']
     rounds = aligned_round_ms(raw)
     verify = metrics['jetspec_verify_round_ms']
@@ -393,27 +432,17 @@ def anatomy(raw, *, log=None):
                 source='existing host counters; target_step_times excluding every prompt prefill',
                 population='all measured physical rounds, before EOS/rule-A credit reduction',
                 limitation='draft publications include unused proposals and redrafts; draft and verify overlap, so their durations do not add to round wall time')
-    if raw.get('run_manifest', {}).get('env', {}).get(environment_name('engine', 'engine_settings.chain_graph')) == 'seg':
+    environment = raw.get('run_manifest', {}).get('env', {})
+    if environment.get(environment_name('engine', 'engine_settings.chain_graph')) == 'seg':
         result.update(draft_ms=None, draft_work_ms_per_verified_round=None,
                       draft_source='unmeasured: graphed candidate wire timer is zero-filled')
-        records, active = [], None
-        log = log or ''
-        phased = 'SERVE_READ_PHASE_START ' in log
-        for line in log.splitlines():
-            if line.startswith('SERVE_READ_PHASE_START '):
-                active = line.split(' ', 1)[1]
-            elif line.startswith('SERVE_READ_PHASE_END '):
-                active = None
-            if phased and active != 'measured':
-                continue
-            if 'EVAL_DRAFT_TIMING ' in line:
-                row, _ = json.JSONDecoder().raw_decode(line.split('EVAL_DRAFT_TIMING ', 1)[1])
-                if row['seq_id'] >= 0:
-                    records.append(row)
-        if records:
-            total = [r['total_ms'] for r in records]
-            redraft = [r['redraft_ms'] for r in records if r['redraft_ms'] is not None]
-            proposal = [r['total_ms'] - (r['redraft_ms'] or 0) for r in records]
+        if draft_timings is None:
+            host_fast = environment.get(environment_name('engine', 'engine_settings.draft_host_fast')) == '1'
+            draft_timings = _draft_timing_records(log or '', draft_metrics=metrics if host_fast else None)
+        if draft_timings:
+            total = [r['total_ms'] for r in draft_timings]
+            redraft = [r['redraft_ms'] for r in draft_timings if r['redraft_ms'] is not None]
+            proposal = [r['total_ms'] - (r['redraft_ms'] or 0) for r in draft_timings]
             if any(v < 0 for v in proposal + redraft):
                 raise ValueError('draft timing spans are negative')
             result.update(draft_ms=stats(proposal), redraft_ms=stats(redraft) if redraft else None,
@@ -618,7 +647,7 @@ def write_eval_records(config, *, recipe_method, output, eval_values, process_wa
                             for marker in ('EVAL_ROUND', 'CHAIN_FALLBACK')
                             for value in read.get(marker, []))
             raw['eval']['counters'] = read_counters(log, raw['metrics'])
-            raw['eval']['anatomy'] = anatomy(raw, log=log)
+            raw['eval']['anatomy'] = anatomy(raw, draft_timings=read.get('EVAL_DRAFT_TIMING'))
             raw['eval']['paper_metrics'] = reduce_paper_read(raw, 'jetspecpp', eos_token_ids=condition['eos_token_ids'])
             refresh = eval_values['refresh_mode']
             if refresh != 'full':

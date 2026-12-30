@@ -20,6 +20,7 @@ from torch.nn import functional as F
 from safetensors import safe_open
 from jetspec.engines.jetspec_plus_plus.draft.drafter import served_target_layer_ids
 from jetspec.engines.jetspec_plus_plus.runtime.config_values import config_values
+from jetspec.engines.jetspec_plus_plus.runtime.read_log import write_log_line
 
 
 TARGET_LAYER_IDS = list(served_target_layer_ids())
@@ -591,13 +592,12 @@ run_config=None) -> LoadedBlockhead:
     )
     linear.lookahead = contract.lookahead
     linear.draft_offset = contract.draft_offset
-    print(
+    write_log_line(
         "W273_BLOCKHEAD_LOAD "
         f"arm={'domino' if contract.domino else 'blockhead'}-{contract.lookahead} "
         f"lookahead={contract.lookahead} "
         f"dtype={str(dtype).removeprefix('torch.')} "
-        f"target_weights={contract.target_weights}",
-        flush=True,
+        f"target_weights={contract.target_weights}"
     )
     return LoadedBlockhead(
         drafter=TimedLinearBlockhead(linear, domino=domino_walk, run_config=run_config),

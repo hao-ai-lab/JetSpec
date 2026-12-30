@@ -3,6 +3,8 @@ from jetspec.engines.jetspec_plus_plus.runtime.kernel_profiles import kernel_ena
 from jetspec.engines.jetspec_plus_plus.draft.sequence import staged_context
 from jetspec.engines.jetspec_plus_plus.draft.config import legacy_name, named_setting, legacy_values, with_settings
 import os
+from queue import SimpleQueue
+from threading import Condition, Thread
 import time
 import json
 import sys
@@ -12,6 +14,7 @@ import dataclasses
 
 from jetspec.engines.jetspec_plus_plus.serving.model_runner import ModelRunner
 from jetspec.engines.jetspec_plus_plus.runtime.config import Config
+from jetspec.engines.jetspec_plus_plus.runtime.read_log import write_log_line
 from jetspec.engines.jetspec_plus_plus.models.context import set_context
 from jetspec.engines.jetspec_plus_plus.models.context import reset_context
 from jetspec.engines.jetspec_plus_plus.wire.nccl_pack import append_jetspec_tap_mirrors
@@ -21,6 +24,7 @@ from jetspec.engines.jetspec_plus_plus.draft.drafter import JetSpecDrafter
 from jetspec.engines.jetspec_plus_plus.draft.drafter import JetSpecSequence
 from jetspec.engines.jetspec_plus_plus.draft.drafter import anchor_known_correction
 from jetspec.engines.jetspec_plus_plus.draft.drafter import following_candidate_from_token_block
+from jetspec.engines.jetspec_plus_plus.draft.host_trim import StoreCompletion
 from jetspec.engines.jetspec_plus_plus.draft.live_rows import admission_hypotheses
 from jetspec.engines.jetspec_plus_plus.draft.live_rows import select_live_block
 from jetspec.engines.jetspec_plus_plus.draft.live_rows import e04_lean
@@ -60,6 +64,65 @@ def _later(call):
         _DEFERRED.append(call)
     else:
         call()
+
+
+class CandidatePayloadPublisher:
+    """Publish serialized candidate wires on a daemon thread without blocking the draft loop."""
+
+    def __init__(self, store):
+        self._store = store.clone()
+        self._pending = SimpleQueue()
+        self._progress = Condition()
+        self._posted = self._written = 0
+        self._error = None
+
+        def publish():
+            while True:
+                key, payload, timing, completion = self._pending.get()
+                try:
+                    if timing is not None:
+                        start = time.perf_counter_ns()
+                    self._store.set(key, payload)
+                    if timing is not None or completion is not None:
+                        end = time.perf_counter_ns()
+                        if completion is not None:
+                            completion.mark_stored(end)
+                        if timing is not None:
+                            timing.append((start, end))
+                except Exception as error:
+                    with self._progress:
+                        self._error = error
+                        self._progress.notify_all()
+                    return  # A later payload cannot repair the missing ID.
+                with self._progress:
+                    self._written += 1
+                    self._progress.notify_all()
+
+        Thread(target=publish, name="draft-candidate-publish", daemon=True).start()
+
+    def post(self, key: str, payload: bytes, *, timed: bool = False,
+             completion: StoreCompletion | None = None) -> tuple[int, int] | None:
+        """Enqueue a wire, filling completion on the writer and joining only for handoff timing."""
+        if self._error is not None:
+            raise self._error
+        timing = [] if timed else None
+        self._posted += 1
+        self._pending.put((key, payload, timing, completion))
+        if timing is not None:
+            self.flush()
+            return timing[0]
+        return None
+
+    def flush(self, *, wait: bool = True) -> bool:
+        """Surface a failed write and report whether all posted writes have finished."""
+        if wait and self._written != self._posted:
+            with self._progress:
+                self._progress.wait_for(
+                    lambda: self._written == self._posted or self._error is not None)
+        error = self._error
+        if error is not None:
+            raise error
+        return self._written == self._posted
 
 
 def _flush_deferred():
@@ -119,7 +182,7 @@ def _candidate_set_from_rows(seq_id, round_id, blocks, host_keys=None, keys_vali
     if metrics is not None:
         record = dict(seq_id=int(seq_id), round_id=int(round_id), **metrics)
         if joined_metrics is None:
-            _later(lambda: print('W270_HEAD ' + json.dumps(record), flush=True))
+            _later(lambda: write_log_line('W270_HEAD ' + json.dumps(record)))
         else:
             joined_metrics.append('W270_HEAD ' + json.dumps(record) + '\n')
     return candidate
@@ -442,9 +505,14 @@ class DraftRequestTransport:
                               for index, candidate in enumerate(candidate_sets)))
             if _device_publish(run_config) and getattr(mailbox, '_device_publish_ready', False) and not direct:
                 raise RuntimeError('JETSPEC_DEVICE_PUBLISH candidate order differs from packet')
+            candidate_device = self._pair_candidate_device
+            if candidate_device is not None:
+                candidate_device.reserve(self._jetspec_candidate_send_id)
             packet = (mailbox.pack_published if direct else mailbox.pack)(
                 candidate_sets, times=self.jetspec_candidate_ms,
                 coalesced=coalesced, gaps={} if gaps is None else gaps)
+            if candidate_device is not None:
+                candidate_device.push(self._jetspec_candidate_send_id, packet)
             mailbox._device_publish_ready = False
             tensors=(packet,)
         else:
@@ -524,8 +592,8 @@ class DraftRequestTransport:
                                 coalesced=coalesced, gaps={} if gaps is None else gaps).cpu()
                             same = torch.equal(packet.view(torch.uint8), reference.view(torch.uint8))
                             self._jetspec_publish_checked = checked + 1
-                            print('W641_PUBLISH_CHECK ' + json.dumps(dict(
-                                rounds=self._jetspec_publish_checked, mismatches=int(not same))), flush=True)
+                            write_log_line('W641_PUBLISH_CHECK ' + json.dumps(dict(
+                                rounds=self._jetspec_publish_checked, mismatches=int(not same))))
                             if not same:
                                 raise AssertionError('JETSPEC_DEVICE_PUBLISH packet differs from legacy')
                     pins = torch.cat((views[5], views[2][:, :, :1]), dim=2).tolist()
@@ -534,7 +602,7 @@ class DraftRequestTransport:
                         if candidate_set is not None:
                             pin_home[candidate_set.seq_id] = (candidate_set.round_id, pins[index])
             if setting(run_config, 'engine.engine_settings.chain_tail_trace', '0') == '1':
-                print(f"MAILBOX_ID side=draft event=candidate_send id={self._jetspec_candidate_send_id} sets={[(c.seq_id, c.round_id) if c is not None else None for c in candidate_sets]} branch=admission", flush=True)
+                write_log_line(f"MAILBOX_ID side=draft event=candidate_send id={self._jetspec_candidate_send_id} sets={[(c.seq_id, c.round_id) if c is not None else None for c in candidate_sets]} branch=admission")
             self.jetspec_mailbox_store.set(
                 f"candidate_payload_{self._jetspec_candidate_send_id}",
                 packet.cpu().numpy().tobytes())
@@ -674,16 +742,16 @@ class DraftRequestTransport:
 
             if self.config.verbose:
                 recovery_tokens_target = cache_keys[:, 2].clone()
-                print(f"\n{'='*80}", flush=True)
-                print(f"[CACHE REQUEST] Batch size: {B}, Spec depth: {K}", flush=True)
+                write_log_line(f"\n{'='*80}")
+                write_log_line(f"[CACHE REQUEST] Batch size: {B}, Spec depth: {K}")
                 for i in range(B):
                     seq_id = cache_keys[i, 0].item()
                     keep_idx = cache_keys[i, 1].item()
                     rec_token_target = recovery_tokens_target[i].item()
                     rec_token_text = self.tokenizer.decode([rec_token_target])
                     n_ext = extend_counts[i].item()
-                    print(f"  Seq {seq_id}: keep_idx={keep_idx}, recovery_token={rec_token_target} ('{rec_token_text}'), n_ext={n_ext}", flush=True)
-                print(f"{'='*80}\n", flush=True)
+                    write_log_line(f"  Seq {seq_id}: keep_idx={keep_idx}, recovery_token={rec_token_target} ('{rec_token_text}'), n_ext={n_ext}")
+                write_log_line(f"{'='*80}\n")
 
         if self.config.jetspec_taps:
             start_event = torch.cuda.Event(enable_timing=True)
@@ -751,10 +819,21 @@ class DraftChainSetup:
                 store=self.jetspec_mailbox_store, group=self.jetspec_request_pg,
                 device=self.device, lanes=self.config.speculate_k + 1,
                 hidden=self.config.jetspec_tap_hidden_size,
-                tap_dtype=self.jetspec_drafter.dtype,
+                tap_dtype=self.jetspec_drafter.dtype, run_config=run_config,
                 envelope_bytes=(None if getattr(self, "_hybrid_pair_layout", None) is None else
                                 self._hybrid_pair_layout.outcome_bytes))
             self._chain_inbox.transport = self._pair_transport
+            if setting(run_config, 'engine.engine_settings.pair_candidate_device', '0') == '1':
+                from jetspec.engines.jetspec_plus_plus.draft.live_rows import candidate_wire_numel
+                from jetspec.engines.jetspec_plus_plus.wire.pair_transport import PairCandidateDeviceTransport
+
+                self._pair_candidate_device = PairCandidateDeviceTransport(
+                    store=self.jetspec_mailbox_store, group=self.jetspec_request_pg,
+                    device=self.device, words=candidate_wire_numel(
+                        1, self.config.jetspec_hyp, branch_count(run_config=run_config),
+                        run_config=run_config))
+                if setting(run_config, 'engine.engine_settings.chain_miss_finish_late', '0') == '1':
+                    self._chain_inbox.retirement_refresh = self._pair_candidate_device.refresh_retired
         d=self.jetspec_drafter
         state=JetSpecSequence(
             taps=torch.zeros(32,5,self.config.jetspec_tap_hidden_size,device=d.device,dtype=d.dtype),
@@ -803,7 +882,7 @@ class DraftChainSetup:
                 self.jetspec_rows.propose([seeded], k_hypotheses=seeded_ks,
                     passes=self.config.jetspec_passes, initial=True, **oracle, run_config=run_config)
             if lengths:
-                print(f'W409_PREFIX_SHAPE_PREWARM lengths={sorted(set(lengths))}', flush=True)
+                write_log_line(f'W409_PREFIX_SHAPE_PREWARM lengths={sorted(set(lengths))}')
             # Row counts are Triton constexprs: compile every size a live round can bring
             # (an anchor-prefix append of up to a full block, a rebuilt adapter cache)
             # here, not inside a measured round.
@@ -819,11 +898,11 @@ class DraftChainSetup:
                     sequence._jetspec_seq_id = -1
                     return sequence
                 counts = decoder.prewarm_prefix_appends(throwaway, range(1, draft_width(run_config=run_config if run_config is not None else getattr(self, 'run_config', None)) + 3))
-                print(f'A03_DECODER_APPEND_PREWARM counts=1..{max(counts, default=0)}', flush=True)
+                write_log_line(f'A03_DECODER_APPEND_PREWARM counts=1..{max(counts, default=0)}')
             head = getattr(getattr(d, 'adapter', None), 'head', None)
             if head is not None and hasattr(head, 'prewarm_rebuild_rows'):
                 buckets = head.prewarm_rebuild_rows(state.taps)
-                print(f'A03_ADAPTER_REBUILD_PREWARM buckets={buckets}', flush=True)
+                write_log_line(f'A03_ADAPTER_REBUILD_PREWARM buckets={buckets}')
             if setting(run_config, 'engine.engine_settings.c1_graph', '0') == '1':
                 head = getattr(d.adapter, 'head', None)
                 if head is not None and hasattr(head, 'prewarm_live_query_window'):
@@ -892,13 +971,14 @@ class DraftChainSetup:
                                else '')
             warm_stamp = (f' warm_seconds={chain_warm_seconds:.3f}'
                           if setting(run_config, 'engine.engine_settings.chain_warm_reachable', '0') == '1' else '')
-            print('CHAIN_GRAPH_PREWARM '
-                  f'keys={len(self._chain_graph.entries)} '
-                  f'segment_captures={segment_captures} '
-                  f'decoder_window_captures={window_captures} '
-                  f'reserved_bytes={torch.cuda.memory_reserved(self.device)}'
-                  f'{allocated_stamp}'
-                  f'{warm_stamp}', flush=True)
+            write_log_line(
+                'CHAIN_GRAPH_PREWARM '
+                f'keys={len(self._chain_graph.entries)} '
+                f'segment_captures={segment_captures} '
+                f'decoder_window_captures={window_captures} '
+                f'reserved_bytes={torch.cuda.memory_reserved(self.device)}'
+                f'{allocated_stamp}'
+                f'{warm_stamp}')
         torch.cuda.synchronize()
         from jetspec.engines.jetspec_plus_plus.runtime.engine import current_engine
         if 'mxfp4_w4a8' in (current_engine().precision_draft, current_engine().precision_lm_head):
@@ -906,7 +986,28 @@ class DraftChainSetup:
             from jetspec.engines.jetspec_plus_plus.models.target_linear import report_nvfp4_census, report_w4a8_sites
             report_w4a8_sites()
             report_nvfp4_census(dict(drafter=d, rows=self.jetspec_rows), self.device)
-        print('W240_T_MODULE_WARMUP=complete synthetic_state_unpublished',flush=True)
+        if setting(run_config, 'engine.engine_settings.draft_trim_adapter', '0') == '1':
+            from jetspec.engines.jetspec_plus_plus.kernels.adapter.trim_adapter import report as report_trim
+            report_trim()  # the one TRIM_ENGAGED record
+        from jetspec.engines.jetspec_plus_plus.kernels.trim_jpass import report_engagement
+        report_engagement()  # draft_trim_jpass: one TRIM_ENGAGED line once warmup has captured every graph
+        from jetspec.engines.jetspec_plus_plus.kernels.adapter.trim_mlpnorm import report_engagement as mlpnorm_engagement
+        mlpnorm_engagement()  # draft_trim_mlpnorm: one TRIM_ENGAGED line once warmup has captured every graph
+        from jetspec.engines.jetspec_plus_plus.draft.adapter_qk_batched import report as report_qk_batched
+        report_qk_batched(run_config)  # draft_adapter_qk_batched: one TRIM_ENGAGED line once its loops checked routes
+        from jetspec.engines.jetspec_plus_plus.kernels.adapter.adapter_attention_fused import report_direct
+        report_direct(run_config)  # adapter_direct_attention: one record with the sites that took the direct kernel
+        from jetspec.engines.jetspec_plus_plus.kernels.fused_mlp_pdl import report as report_mlp_pdl
+        from jetspec.engines.jetspec_plus_plus.kernels.fused_mlp_tail import report as report_mlp_tail
+        from jetspec.engines.jetspec_plus_plus.kernels.mlp_tile_kn import report as report_tile_kn
+        from jetspec.engines.jetspec_plus_plus.kernels.fused_mlp_block import report as report_mlp_block
+        report_mlp_block(run_config)
+        report_tile_kn(run_config)
+        report_mlp_tail(run_config)
+        from jetspec.engines.jetspec_plus_plus.draft.smallm_slab import report as report_slab
+        report_slab(run_config)
+        report_mlp_pdl(run_config)  # draft_mlp_pdl: one TRIM_ENGAGED or TRIM_DECLINED line
+        write_log_line('W240_T_MODULE_WARMUP=complete synthetic_state_unpublished')
 
     # new one, with true asynchrony
     def _check_draft_compile_pin_served(self, engine=None):
@@ -1120,7 +1221,7 @@ class DraftChainSetup:
                         torch.tensor(HASH_WEIGHTS, dtype=torch.int64, device=self.device))),
                     k=-1, a=-1).pack()
                 mismatches = int((host_packet != device_packet.cpu()).sum())
-                print(f"CHAIN_ADMIT_HOST_LEAN_CHECK mismatch={mismatches}")
+                write_log_line(f"CHAIN_ADMIT_HOST_LEAN_CHECK mismatch={mismatches}")
                 if mismatches:
                     raise RuntimeError("host round-0 packet differs from device packet")
             fake_packet = (host_packet.pin_memory().to(self.device, non_blocking=True)
@@ -1172,7 +1273,33 @@ class DraftChainSetup:
                 build, capacity=len(keys), **kwargs,
                 shadow_state=lambda key, buffers: shadow_state_tensors(
                     buffers, self.jetspec_rows), run_config=run_config)
+            candidate_device = self._pair_candidate_device
+            if candidate_device is not None:
+                def reserve_candidate():
+                    candidate_device.reserve(self._jetspec_candidate_send_id)
+
+                def enqueue_redraft(buffers):
+                    candidate_device.push(self._jetspec_candidate_send_id,
+                                          buffers["redraft_wire"], buffers["redraft_err"])
+
+                def enqueue_candidate(buffers):
+                    candidate_device.push(self._jetspec_candidate_send_id,
+                                          buffers["publisher"].wire, buffers["err"])
+
+                graph.before_candidate_enqueue = reserve_candidate
+                graph.after_redraft_enqueue = enqueue_redraft
+                graph.after_candidate_enqueue = enqueue_candidate
+            # draft_prelaunch_device: every rank precondition is checked here, before any capture.
+            from jetspec.engines.jetspec_plus_plus.draft.prelaunch_device import PrelaunchDevice
+            graph.prelaunch = PrelaunchDevice.for_rank(
+                run_config, setting, graph=graph, transport=getattr(self, "_pair_transport", None),
+                hybrid=getattr(self, "_hybrid_pair_layout", None) is not None,
+                cuda=torch.device(self.device).type == "cuda")
             graph.prewarm(keys, after_capture=restore, run_config=run_config)
+            if graph.prelaunch is not None:
+                write_log_line(graph.prelaunch.engaged_line())  # the one TRIM_ENGAGED or decline line
+                if not graph.prelaunch.keys:
+                    graph.prelaunch = None
             self._chain_static_capacity = capacity
             self._chain_static_wire_cap = wire_row_cap
             self._chain_static_hidden = initial_taps.shape[-1]
@@ -1200,22 +1327,53 @@ class DraftChainSetup:
         anatomy_lite = anatomy_enabled(run_config)
         tracker = ChainLengthTracker(capacity=last, lanes=lanes,
                                      L_known=L_admit, mirrored_round=-1)
+        # draft_trim_host: round lines held to the request end, and the per-round
+        # key, cover and fixed-choice lookups memoized for this request.
+        from jetspec.engines.jetspec_plus_plus.draft.host_trim import round_lines
+        lines = round_lines(self, run_config, setting)
+        trim = lines.hold
+        tail_trace = setting(run_config, 'engine.engine_settings.chain_tail_trace', '0') == '1'
+        handoff_timing = setting(run_config, 'engine.engine_settings.chain_handoff_timing', "0") == "1"
+        redraft_field = setting(run_config, 'engine.engine_settings.chain_miss_redraft', "0") == "1"
+        memo_keys, memo_cover, memo_choice, memo_homes = {}, {}, {}, {}
+
+        def round_key(length, row_cap):
+            if not trim:
+                return chain_key(length, row_cap)
+            key = memo_keys.get((length, row_cap))
+            if key is None:
+                key = memo_keys[(length, row_cap)] = chain_key(length, row_cap)
+            return key
+
+        def fixed_choice(length):
+            if not trim:
+                return chain_fixed_choice(fixed_config, length, switch_L)
+            choice = memo_choice.get(length)
+            if choice is None:
+                choice = memo_choice[length] = chain_fixed_choice(fixed_config, length, switch_L)
+            return choice
 
         def covering_length(length):
-            return next((covered for covered in lengths if covered >= length
-                         and all(chain_key(covered, row_cap) in graph.entries
-                                 for row_cap in row_caps)), None)
+            if trim and length in memo_cover:
+                return memo_cover[length]
+            covered = next((covered for covered in lengths if covered >= length
+                            and all(round_key(covered, row_cap) in graph.entries
+                                    for row_cap in row_caps)), None)
+            if trim and graph._prewarmed:
+                # A prewarmed graph never captures or evicts a key.
+                memo_cover[length] = covered
+            return covered
 
         def key_for(tracker, round_id):
             length = covering_length(tracker.bucket(round_id, step=128))
             if length is None:
                 return None
-            candidates = tuple(chain_key(length, row_cap)
+            candidates = tuple(round_key(length, row_cap)
                                for row_cap in row_caps)
             clock = self._w320_clock
             if fixed_config is not None:
                 key = candidates[row_caps.index(R)] if R in row_caps else candidates[0]
-                choice = chain_fixed_choice(fixed_config, length, switch_L)
+                choice = fixed_choice(length)
                 if not (handoff or prepost or clock is None):
                     clock.arrive(time.perf_counter(), clean=True)
                     launch_config = (f"J{choice[0]}-R{int(choice[1])}"
@@ -1245,13 +1403,13 @@ class DraftChainSetup:
             if length is None:
                 raise RuntimeError("chain capacity has no captured graph covering the live prefix")
             graph.fallback_counts["capacity"] += 1
-            print("CHAIN_FALLBACK " + json.dumps(dict(
+            lines.record("CHAIN_FALLBACK ", dict(
                 seq_id=seq_id, round=round_id + 1, reason="capacity",
                 last_resort=True, key=length,
-                count=graph.fallback_counts["capacity"])), flush=True)
-            self._chain_preselected_choice = (chain_fixed_choice(fixed_config, length, switch_L)
+                count=graph.fallback_counts["capacity"]))
+            self._chain_preselected_choice = (fixed_choice(length)
                                              if fixed_config is not None else (1, False))
-            return chain_key(length, R if R in row_caps else row_caps[0])
+            return round_key(length, R if R in row_caps else row_caps[0])
 
         def select(key):
             from jetspec.engines.jetspec_plus_plus.runtime.kernel_profiles import kernel_enabled
@@ -1279,61 +1437,158 @@ class DraftChainSetup:
                 entry.buffers["rp"][Offset.J_ROUND].fill_(choice[0])
             return choice
 
-        def publish_redraft(buffers, round_id):
-            if setting(run_config, 'engine.engine_settings.chain_tail_trace', '0') == '1':
-                print(f"MAILBOX_ID side=draft event=candidate_send id={self._jetspec_candidate_send_id} seq={seq_id} round={round_id} branch=redraft", flush=True)
-            self.jetspec_mailbox_store.set(
+        host_fast = setting(run_config, 'engine.engine_settings.draft_host_fast', '0') == '1'
+        if host_fast and getattr(self, "_candidate_publisher", None) is None and hasattr(self.jetspec_mailbox_store, "clone"):
+            self._candidate_publisher = CandidatePayloadPublisher(self.jetspec_mailbox_store)
+        publisher = getattr(self, "_candidate_publisher", None) if host_fast else None
+        async_send = publisher.post if publisher is not None else None
+        send_candidate = async_send or self.jetspec_mailbox_store.set
+        profile_publish = setting(run_config, 'engine.engine_settings.draft_trim_host_profile', "0") == "1"
+        deadline_clock = self._w320_clock if not prepost else None
+        stamp_deadline = publisher is not None and deadline_clock is not None
+
+        def send_publication(key, payload, timing, start, completion):
+            if async_send is not None and (timing or completion is not None):
+                return async_send(key, payload, timed=timing, completion=completion)
+            send_candidate(key, payload)
+            if timing or completion is not None:
+                end = time.perf_counter_ns()
+                if completion is not None:
+                    completion.mark_stored(end)
+                if timing:
+                    return start, end
+
+        def publish_redraft(buffers, round_id, *, completion=None):
+            if (tail_trace if trim else
+                    setting(run_config, 'engine.engine_settings.chain_tail_trace', '0') == '1'):
+                lines.line(f"MAILBOX_ID side=draft event=candidate_send id={self._jetspec_candidate_send_id} seq={seq_id} round={round_id} branch=redraft")
+            send_publication(
                 f"candidate_payload_{self._jetspec_candidate_send_id}",
-                buffers["redraft_home"].numpy().tobytes())
+                buffers["redraft_home"].numpy().tobytes(), False, None, completion)
             self._jetspec_sent_candidates.add((seq_id, round_id))
             self._jetspec_candidate_send_id += 1
 
-        def publish(buffers, round_id):
-            timing = setting(run_config, 'engine.engine_settings.chain_handoff_timing', "0") == "1"
-            publish_start = time.perf_counter_ns() if timing else None
+        def publish(buffers, round_id, *, sent=None, completion=None):
+            if sent is None:
+                timing = (handoff_timing if trim else
+                          setting(run_config, 'engine.engine_settings.chain_handoff_timing', "0") == "1")
+                start = time.perf_counter_ns() if timing and publisher is None else None
+                if (tail_trace if trim else
+                        setting(run_config, 'engine.engine_settings.chain_tail_trace', '0') == '1'):
+                    lines.line(f"MAILBOX_ID side=draft event=candidate_send id={self._jetspec_candidate_send_id} seq={seq_id} round={round_id + 1} branch=next_round")
+                key = f"candidate_payload_{self._jetspec_candidate_send_id}"
+                payload = buffers["wire_home"].numpy().tobytes()
+                if (anatomy_lite or stamp_deadline) and completion is None:
+                    completion = StoreCompletion()
+                store_times = send_publication(key, payload, timing, start, completion)
+                record_key, record_choice = self._chain_last_key, self._chain_last_choice
+            else:
+                store_times, completion, record_key, record_choice = sent
             records = []
-            if setting(run_config, 'engine.engine_settings.chain_tail_trace', '0') == '1':
-                print(f"MAILBOX_ID side=draft event=candidate_send id={self._jetspec_candidate_send_id} seq={seq_id} round={round_id + 1} branch=next_round", flush=True)
-            self.jetspec_mailbox_store.set(
-                f"candidate_payload_{self._jetspec_candidate_send_id}",
-                buffers["wire_home"].numpy().tobytes())
-            lite_publish_ns = time.monotonic_ns() if anatomy_lite else None
-            if timing:
-                publish_end = time.perf_counter_ns()
+            if store_times is not None:
+                publish_start, publish_end = store_times
                 records.append(("CHAIN_HANDOFF_PUBLISH ", dict(
                     seq_id=seq_id, round=round_id + 1,
                     publish_ns=publish_end,
                     store_us=round((publish_end - publish_start) / 1000, 1))))
-            self._jetspec_sent_candidates.add((seq_id, round_id + 1))
-            self._jetspec_candidate_send_id += 1
-            if self._w320_clock is not None and not prepost:
-                self._w320_clock.learn_chain_times(
-                    self._chain_last_key, graph.last_ms.get(self._chain_last_key, {}), 0.0)
-                deadline = self._w320_clock.published(time.perf_counter())
+            if sent is None:
+                self._jetspec_sent_candidates.add((seq_id, round_id + 1))
+                self._jetspec_candidate_send_id += 1
+            if deadline_clock is not None:
+                deadline_clock.learn_chain_times(
+                    record_key, graph.last_ms.get(record_key, {}), 0.0)
+                if stamp_deadline:
+                    # The non-preposted clock must commit this round before the next
+                    # arrival can reset it. Preposted hits do not use this clock.
+                    stamp = completion.stamp(publisher.flush)
+                    deadline = deadline_clock.published(stamp.perf_ns / 1e9)
+                    deadline["published_ns"] = stamp.perf_ns
+                else:
+                    deadline = deadline_clock.published(time.perf_counter())
                 records.append(('W320_DEADLINE ', dict(
                     seq_id=seq_id, round_id=round_id + 1, **deadline)))
-            records.append(("CHAIN_ROUND ", dict(
+            if anatomy_lite:
+                stamp = completion.stamp()
+                lite = [buffers['_lite_command_ns'], buffers['_lite_chain_end_ns'],
+                        stamp.monotonic_ns if stamp is not None else None,
+                        round(graph.last_span_ms[record_key], 6),
+                        {name: round(value, 6) for name, value in graph.last_ms[record_key].items()}]
+            round_record = dict(
                 seq_id=seq_id, round=round_id, published_round=round_id + 1,
                 L=int(receiver.mirrors[receiver.slot_for_round(round_id)][OutcomeOffset.L]),
-                key=self._chain_last_key.L_bucket,
-                config=f"J{self._chain_last_choice[0]}-R{int(self._chain_last_choice[1])}",
-                row_cap=self._chain_last_key.R, sync_total=graph.round_syncs,
-                **({'lite': [buffers['_lite_command_ns'], buffers['_lite_chain_end_ns'],
-                    lite_publish_ns, round(graph.last_span_ms[self._chain_last_key], 6),
-                    {name: round(value, 6) for name, value in
-                     graph.last_ms[self._chain_last_key].items()}]} if anatomy_lite else {}),
+                key=record_key.L_bucket,
+                config=f"J{record_choice[0]}-R{int(record_choice[1])}",
+                row_cap=record_key.R, sync_total=graph.round_syncs,
+                **({'lite': lite} if anatomy_lite else {}),
                 **({"redraft": bool(buffers.get("host_redrafted", False))}
-                   if setting(run_config, 'engine.engine_settings.chain_miss_redraft', "0") == "1"
+                   if (redraft_field if trim else
+                       setting(run_config, 'engine.engine_settings.chain_miss_redraft', "0") == "1")
                    else {}),
                 mix=dict(graph.mix), cap_mix=dict(graph.cap_mix),
-                fallback=dict(graph.fallback_counts))))
+                fallback=dict(graph.fallback_counts))
+            if anatomy_lite and lite[2] is None:
+                def anatomy_record():
+                    stamp = completion.stamp(None if lines.hold else publisher.flush)
+                    if stamp is not None:
+                        lite[2] = stamp.monotonic_ns
+                    else:
+                        round_record.pop('lite', None)  # No completed write on error.
+                    return round_record
+                records.append(("CHAIN_ROUND ", anatomy_record))
+            else:
+                records.append(("CHAIN_ROUND ", round_record))
             if prepost or post_lean:
                 def emit():
                     for prefix, payload in records:
-                        print(prefix + json.dumps(payload), flush=True)
+                        lines.record(prefix, payload)
                 return emit
             for prefix, payload in records:
-                print(prefix + json.dumps(payload), flush=True)
+                lines.record(prefix, payload)
+
+        def prepare_publish(buffers, round_id):
+            """Bind the store and pinned view. Transfer ownership at the send.
+
+            The send returns an optional completion stamp slot.
+            """
+            if trim:
+                timing, trace = handoff_timing, tail_trace
+                wire_home = buffers["wire_home"]
+                held = memo_homes.get(id(wire_home))
+                if held is None or held[0] is not wire_home:
+                    held = memo_homes[id(wire_home)] = (wire_home, wire_home.numpy())
+                home = held[1]
+            else:
+                timing = setting(run_config, 'engine.engine_settings.chain_handoff_timing', "0") == "1"
+                trace = setting(run_config, 'engine.engine_settings.chain_tail_trace', '0') == '1'
+                home = buffers["wire_home"].numpy()
+            record_key, record_choice = self._chain_last_key, self._chain_last_choice
+            completion = (StoreCompletion() if anatomy_lite or profile_publish or stamp_deadline
+                          or (publisher is not None and (trace or "eval_audit" in buffers)) else None)
+            sent = None
+
+            def send_first():
+                nonlocal sent
+                if sent is not None:
+                    return completion
+                send_id = self._jetspec_candidate_send_id
+                start = time.perf_counter_ns() if timing and publisher is None else None
+                if trace:
+                    lines.line(f"MAILBOX_ID side=draft event=candidate_send id={send_id} seq={seq_id} round={round_id + 1} branch=next_round")
+                key = f"candidate_payload_{send_id}"
+                payload = home.tobytes()
+                store_times = send_publication(key, payload, timing, start, completion)
+                self._jetspec_sent_candidates.add((seq_id, round_id + 1))
+                self._jetspec_candidate_send_id += 1
+                sent = store_times, completion, record_key, record_choice
+                return completion
+
+            def finish(completed=None):
+                send_first()
+                return publish(buffers if completed is None else completed, round_id, sent=sent)
+
+            return send_first, finish
+
+        publish.prepare_wait = prepare_publish
 
         pair_push = transport_enabled('pair_outcome_push', run_config=run_config)
         pair_check = setting(run_config, 'engine.engine_settings.pair_outcome_push_check', "0") == "1"
@@ -1354,8 +1609,8 @@ class DraftChainSetup:
             length = covering_length(tracker.bucket(round_id, step=128))
             if length is None:
                 return None  # let the fresh mirror decide near capacity
-            key = chain_key(length, R if fixed_config is not None else row_caps[0])
-            self._chain_preselected_choice = chain_fixed_choice(fixed_config, length, switch_L)
+            key = round_key(length, R if fixed_config is not None else row_caps[0])
+            self._chain_preselected_choice = fixed_choice(length)
             return round_id, key, graph.prepare(key, run_config=run_config)
 
         recorder = None
@@ -1400,13 +1655,39 @@ class DraftChainSetup:
             elif not recorder.closed:
                 recorder.mark_request(admission)
 
-        self._chain_runtime = ChainRoundDriver(
+        if trim and not getattr(self, "_chain_trim_engaged", False):
+            from jetspec.engines.jetspec_plus_plus.draft.host_trim import engaged_line
+            self._chain_trim_engaged = True
+            write_log_line(engaged_line(
+                prewarmed=bool(getattr(graph, "_prewarmed", False)),
+                wait_lean=setting(run_config, 'engine.engine_settings.chain_wait_lean', '0') == '1',
+                noev=setting(run_config, 'engine.engine_settings.draft_fuse_noev', '0') == '1',
+                cuda=torch.device(self.device).type == "cuda",
+                wait_ring=getattr(graph, "wait_events", None) is not None,
+                miss_redraft=redraft_field,
+                fence_free=setting(run_config, 'engine.engine_settings.chain_fence_free', '0') == '1',
+                bucket_ahead=setting(run_config, 'engine.engine_settings.chain_bucket_ahead', '0') == '1'))
+        driver = self._chain_runtime = ChainRoundDriver(
             store=self.jetspec_mailbox_store, request_group=self.jetspec_request_pg,
             graph=graph, receiver=receiver, tracker=tracker, seq_id=seq_id,
             key_for=key_for, select=select, publish=publish, inbox=self._chain_inbox,
             publish_redraft=publish_redraft, fallback=fallback, start_round=0,
             pre_stage=(pre_stage if handoff else None), recorder=recorder,
-            rows=self.jetspec_rows, run_config=run_config)
+            rows=self.jetspec_rows, run_config=run_config, lines=lines,
+            wait_candidate_publish=publisher.flush if publisher is not None else None)
+        if host_fast and seq_id != -1:
+            from jetspec.engines.jetspec_plus_plus.draft.host_trim import host_fast_engaged_line
+            # Recording can change which sites engage between real requests.
+            line = host_fast_engaged_line(
+                prelaunched=driver._immediate_launch,
+                async_publish=async_send is not None,
+                split_sync=driver._split_p_sync,
+                defer_release=driver._prepared_prelaunch,
+                tight_loop=True,
+                overlap_publish=driver._overlap_publish)
+            if line != getattr(self, "_chain_host_fast_engaged_line", None):
+                self._chain_host_fast_engaged_line = line
+                write_log_line(line)
 
 
 class DraftRunner(
@@ -1467,6 +1748,13 @@ class DraftRunner(
         self.profile_draft = self.run_config.engine.engine_settings.profile_draft == "1"
         from jetspec.engines.jetspec_plus_plus.runtime.engine import current_engine, install_engine
         self.engine = install_engine(engine if engine is not None else getattr(cfg, 'engine', None) or current_engine())
+        from jetspec.engines.jetspec_plus_plus.kernels.fused_mlp_block import qualify_device, require_placement
+        from jetspec.engines.jetspec_plus_plus.serving.device_placement import cuda_device_for_rank
+        draft_device = torch.device('cuda', cuda_device_for_rank(rank, run_config=self.run_config))
+        qualified = qualify_device(self.run_config, draft_device)
+        if qualified is not self.run_config:
+            self.run_config = run_config = qualified
+        require_placement(self.run_config, engine=self.engine)
         from jetspec.engines.jetspec_plus_plus.draft.serve_policy import install_method_settings
         install_method_settings(getattr(cfg, 'method_settings', None))
         self._hybrid_pair_layout = None
@@ -1516,6 +1804,8 @@ class DraftRunner(
         self._jetspec_wire_capacity = None
         self._chain_runtime = None
         self._pair_transport = None
+        self._pair_candidate_device = None
+        self._candidate_publisher = None
         self.oracle_anchor = self.config.jetspec and anchor_mode(run_config=self.run_config) == 'oracle'
         if self.oracle_anchor and (setting(self.run_config, 'engine.engine_settings.rows') != '1'
                 or self.config.jetspec_sync or self.config.jetspec_wait_ms != float('inf')):
@@ -1545,7 +1835,7 @@ class DraftRunner(
                     optimized=setting(self.run_config, 'engine.engine_settings.rows_fast', "0") == "1",
                     graphs=setting(self.run_config, 'engine.engine_settings.rows_graphs', "0") == "1", branches=branch_count(run_config=self.run_config),
                     f_graphs=setting(self.run_config, 'engine.engine_settings.f_graphs', "0") == "1", run_config=self.run_config, target_model_path=cfg.model)
-                print(f"W234_ROWS=enabled F={branch_count(run_config=run_config)} live-kth adapter=shared-prefix", flush=True)
+                write_log_line(f"W234_ROWS=enabled F={branch_count(run_config=run_config)} live-kth adapter=shared-prefix")
                 # serving: the miss fallback row and the round-ahead draft deadline (both default off)
                 self._w320_redraft = miss_redraft(run_config=run_config)
                 # Validate the force setting here; the target reads it, not this rank.
@@ -1558,7 +1848,7 @@ class DraftRunner(
                                      "the deadline also requires N=1")
             if self.config.jetspec_draft_graphs and self.jetspec_rows is None:
                 raise ValueError('retired graphed draft head requires a sealed historical read')
-            print("W220_DRAFT_GRAPHS=disabled adapter=eager", flush=True)
+            write_log_line("W220_DRAFT_GRAPHS=disabled adapter=eager")
 
         self.jetspec_catchup_drafter = self.jetspec_drafter
         if (self.config.jetspec and self.jetspec_rows is not None and self.jetspec_rows.optimized
@@ -1568,7 +1858,7 @@ class DraftRunner(
         if self.is_draft and self.draft_async:
             self._prepare_async_draft()
             self._draft_step_times = []
-            print(f'DraftRunner set up, starting draft_loop', flush=True)
+            write_log_line(f'DraftRunner set up, starting draft_loop')
             self.draft_loop(run_config=self.run_config)
 
     def _prepare_async_draft(self):
@@ -1597,6 +1887,9 @@ class DraftRunner(
             if chain_mode:
                 if self._chain_runtime is None:
                     _, command = self._chain_inbox.next()
+                elif getattr(self._chain_runtime, "_host_fast", False):
+                    command = self._chain_runtime.run_until_boundary(
+                        run_config=run_config if run_config is not None else getattr(self, 'run_config', None))
                 else:
                     command = self._chain_runtime.next(run_config=run_config if run_config is not None else getattr(self, 'run_config', None))
                 cmd = {"outcome": 0, "prefill": 1, "exit": 2,
@@ -1606,6 +1899,8 @@ class DraftRunner(
 
             # PREFILL: run the draft prefill and then loop back
             if cmd == 1:
+                if getattr(self, "_candidate_publisher", None) is not None:
+                    self._candidate_publisher.flush()
                 self.draft_async_prefill(run_config=run_config)
                 continue
 
@@ -1651,10 +1946,12 @@ class DraftRunner(
 
             # EXIT: clean up and break out of the loop
             elif cmd == 2:
+                if getattr(self, "_candidate_publisher", None) is not None:
+                    self._candidate_publisher.flush()
                 _run_idle()
                 if self._draft_step_times:
                     avg_ms = sum(self._draft_step_times) * 1000 / len(self._draft_step_times)
-                    print(f"[metrics] Avg draft step time (ms): {avg_ms:.2f}", flush=True)
+                    write_log_line(f"[metrics] Avg draft step time (ms): {avg_ms:.2f}")
                 if self.config.jetspec_taps:
                     recv_sorted = sorted(self._jetspec_tap_recv_ms)
                     bytes_sorted = sorted(self._jetspec_tap_payload_bytes)
@@ -1684,10 +1981,7 @@ class DraftRunner(
                             for seq_id, taps in self.jetspec_tap_mirrors.items()
                         },
                     }
-                    print(
-                        f"[jetspec_taps] draft_metrics={json.dumps(summary, sort_keys=True)}",
-                        flush=True,
-                    )
+                    write_log_line(f"[jetspec_taps] draft_metrics={json.dumps(summary, sort_keys=True)}")
                 self.exit()
                 break
 

@@ -4,6 +4,7 @@ from jetspec.engines.jetspec_plus_plus.draft.chain.refresh_swap import (
     RefreshSwap as ServingRefreshSwap, NAME, refresh_swap_lean_enabled,
     noise_fill_tokens, rule_f, swap_decision, compact_decision, decision_errors)
 from jetspec.engines.jetspec_plus_plus.runtime.config_values import config_values
+from jetspec.engines.jetspec_plus_plus.runtime.read_log import write_log_line
 from .swap_rule import policy_swap_decision
 from .after_swap_fill import fill_after_swap
 from . import method_value
@@ -100,11 +101,11 @@ class RefreshSwap(ServingRefreshSwap):
         """Default-off per-key audit, emitted only when the serving worker exits."""
         import json
         count = int(self.check_rounds.item())
-        print('SWAP_LEAN_CHECK ' + json.dumps(dict(
+        write_log_line('SWAP_LEAN_CHECK ' + json.dumps(dict(
             bucket=self.window['bucket'], rows=self.pin_slot.numel(), rounds=count,
             mismatches=self.check_errors.cpu().tolist(),
             fields=['khat_used', 'slot', 'swapped_token', 'apply', 'unused_alternative'],
-            records=self.check_records[:min(count, 512)].cpu().tolist())), flush=True)
+            records=self.check_records[:min(count, 512)].cpu().tolist())))
 
     def tensors(self):
         """The mutable state, for the chain's buffers (T0 shadow checkpoint and recording)."""

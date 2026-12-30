@@ -191,6 +191,22 @@ class OutcomePublisher:
             self._queue_jetspec_request(tensors, signal_store=False,
                                         chain_command="outcome", **command_fields)
         seqs[0]._jetspec_device_outcome_published = True
+        defer = getattr(self, '_defer_bookkeeping_hook', None)
+        if defer is not None:
+            elapsed = (time.perf_counter() - started) * 1000
+            pair = None
+            if getattr(self, '_pair_outcome_push', False):
+                pair = dict(seq_id=seq.seq_id, round=seq.jetspec_round + 1,
+                            release_waits=self._pair_transport.release_waits,
+                            ahead_max=self._pair_transport.ahead_max)
+
+            def finish_publish():
+                if pair is not None:
+                    self.metrics.setdefault('jetspec_pair_outcome_rounds', []).append(pair)
+                self.metrics.setdefault('jetspec_device_publish_host_ms', []).append(elapsed)
+
+            defer(finish_publish)
+            return
         if getattr(self, "_pair_outcome_push", False):
             self.metrics.setdefault("jetspec_pair_outcome_rounds", []).append(dict(
                 seq_id=seq.seq_id, round=seq.jetspec_round + 1,

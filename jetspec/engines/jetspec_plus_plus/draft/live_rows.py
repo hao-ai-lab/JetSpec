@@ -15,6 +15,7 @@ from collections import OrderedDict
 from types import SimpleNamespace
 from jetspec.engines.jetspec_plus_plus.runtime.pass_labels import completed_label
 from jetspec.engines.jetspec_plus_plus.runtime.pass_labels import resolve_tau
+from jetspec.engines.jetspec_plus_plus.runtime.read_log import write_log_line
 
 from jetspec.engines.jetspec_plus_plus.draft.drafter import Block
 from jetspec.engines.jetspec_plus_plus.draft.drafter import DraftSuperseded
@@ -457,8 +458,7 @@ def load_kpredictor(drafter, *, run_config=None):
     run_manifest.record_value("kpred_forward", "legacy" if enabled else "not_loaded", run_config=run_config)
     if not enabled:
         return None
-    print("DEPRECATION JETSPEC_LEGACY_KPRED_FORWARD=1: the standalone k predictor is legacy-only",
-          flush=True)
+    write_log_line("DEPRECATION JETSPEC_LEGACY_KPRED_FORWARD=1: the standalone k predictor is legacy-only")
     from jetspec.engines.jetspec_plus_plus.draft.explore import implementation
     KPredictor = implementation("explore.legacy_kpred", "legacy_kpredictor")
     return KPredictor.load(
@@ -833,7 +833,7 @@ class KthRowsDrafter:
             if getattr(eval_swap, 'states_only', False):
                 audit.update(refresh_mode='states_only', swaps=int(eval_swap.eval_effects[0].item()),
                              pins=int(eval_swap.eval_effects[1].item()))
-            print('EVAL_ROUND ' + json.dumps(audit), flush=True)
+            write_log_line('EVAL_ROUND ' + json.dumps(audit))
         return output[0]
 
 
@@ -1072,11 +1072,11 @@ class KthRowsDrafter:
             raise RuntimeError(f'chain admission graph replay byte parity failed for {key}')
         graphs[key] = SimpleNamespace(graph=graph, exact=exact, ids=ids, output=output)
         torch.cuda.synchronize(d.device)
-        print(f'CHAIN_ADMIT_CAPTURE prefix={key[0]} rows={key[1]} '
-              f'ms={(time.perf_counter() - started) * 1000:.3f} '
-              f'allocated_bytes={torch.cuda.memory_allocated(d.device) - allocated_before} '
-              f'reserved_bytes={torch.cuda.memory_reserved(d.device) - reserved_before}',
-              flush=True)
+        write_log_line(
+            f'CHAIN_ADMIT_CAPTURE prefix={key[0]} rows={key[1]} '
+            f'ms={(time.perf_counter() - started) * 1000:.3f} '
+            f'allocated_bytes={torch.cuda.memory_allocated(d.device) - allocated_before} '
+            f'reserved_bytes={torch.cuda.memory_reserved(d.device) - reserved_before}')
         return True
 
     @torch.inference_mode()
@@ -1101,17 +1101,18 @@ class KthRowsDrafter:
             predicted = entry.output.clone()
         counts = self.__dict__.setdefault('_admission_graph_counts', {'graph': 0, 'fallback': 0})
         counts['graph' if entry is not None else 'fallback'] += 1
-        print(f'CHAIN_ADMIT_GRAPH prefix={exact.shape[1]} rows={count} '
-              f'graphed={entry is not None} graph_total={counts["graph"]} '
-              f'fallback_total={counts["fallback"]}', flush=True)
+        write_log_line(
+            f'CHAIN_ADMIT_GRAPH prefix={exact.shape[1]} rows={count} '
+            f'graphed={entry is not None} graph_total={counts["graph"]} '
+            f'fallback_total={counts["fallback"]}')
         if config_values(self.run_config).get('engine.engine_settings.chain_admit_graph_check', '0') == '1':
             # Check every admission, including an unseen-length eager fallback.
             same = torch.equal(predicted, self._admission_forward(exact, ids, run_config=(run_config if run_config is not None else getattr(self, 'run_config', None))))
             mismatches = self.__dict__.get('_admission_graph_mismatches', 0) + int(not same)
             self._admission_graph_mismatches = mismatches
-            print(f'CHAIN_ADMIT_GRAPH_CHECK prefix={exact.shape[1]} rows={count} '
-                  f'graphed={entry is not None} equal={same} mismatches={mismatches}',
-                  flush=True)
+            write_log_line(
+                f'CHAIN_ADMIT_GRAPH_CHECK prefix={exact.shape[1]} rows={count} '
+                f'graphed={entry is not None} equal={same} mismatches={mismatches}')
             if not same:
                 raise RuntimeError('chain admission graph differs from the eager admission call')
         sequence.staged.stage(start_position=exact.shape[1], token_ids=ids[-1:],
@@ -1304,7 +1305,7 @@ class BucketPass:
             self.graph=torch.cuda.CUDAGraph()
             with torch.cuda.graph(self.graph, pool=self.pool):
                 self.logits=self.step()
-            print(f'W240_CAPTURE N={self.head.N} H={self.head.H} F={self.head.F} rows={self.head.layout.r} prefix={self.head.P} ms={(time.perf_counter()-started)*1000:.3f}',flush=True)
+            write_log_line(f'W240_CAPTURE N={self.head.N} H={self.head.H} F={self.head.F} rows={self.head.layout.r} prefix={self.head.P} ms={(time.perf_counter()-started)*1000:.3f}')
         self.graph.replay()
         return self.logits
 

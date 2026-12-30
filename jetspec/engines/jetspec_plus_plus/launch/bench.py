@@ -31,6 +31,7 @@ from jetspec.methods.baselines import eagle3
 import jetspec.engines.jetspec_plus_plus.launch.run_manifest as run_manifest
 from jetspec.engines.jetspec_plus_plus.runtime.env import validate_environment
 from jetspec.engines.jetspec_plus_plus.runtime.launch_env import environment_name
+from jetspec.engines.jetspec_plus_plus.runtime.read_log import write_log_line
 from jetspec.engines.jetspec_plus_plus.runtime.run_config import config_environment
 from jetspec.engines.jetspec_plus_plus.serving.settings import setting
 
@@ -405,10 +406,9 @@ def seal_run_manifest(output_json, *, run_config=None):
     device_name = torch.cuda.get_device_name() if torch.cuda.is_available() else None
     run_manifest.record_value("device_name", device_name, run_config=run_config)
     manifest = run_manifest.write(f"{output_json}.manifest.json")
-    print(f"RUN_MANIFEST sha256={manifest['manifest_sha256']} "
-          f"content_sha256={manifest['content_sha256']} "
-          f"thresholds_sha256={run_manifest.file_sha256('heads/thresholds', manifest) or 'absent'}",
-          flush=True)
+    write_log_line(f"RUN_MANIFEST sha256={manifest['manifest_sha256']} "
+                   f"content_sha256={manifest['content_sha256']} "
+                   f"thresholds_sha256={run_manifest.file_sha256('heads/thresholds', manifest) or 'absent'}")
     return manifest
 
 
@@ -430,7 +430,7 @@ def main(*, run_config=None):
     torch.manual_seed(args.seed)
 
     if args.example and args.numseqs > 8:
-        print("Warning: --example mode supports up to 8 sequences, reducing numseqs from {} to 8".format(args.numseqs))
+        write_log_line("Warning: --example mode supports up to 8 sequences, reducing numseqs from {} to 8".format(args.numseqs))
         args.numseqs = 8
 
     model_name, model_path, draft_path = resolve_model_paths(args, run_config=run_config)
@@ -476,7 +476,7 @@ def main(*, run_config=None):
     if prompts:
         for i, prompt in enumerate(prompts):
             if isinstance(prompt, str):
-                print(f'Prompt: {prompt}')
+                write_log_line(f'Prompt: {prompt}')
                 tokenizer = AutoTokenizer.from_pretrained(model_path)
                 num_tokens = len(tokenizer.encode(prompt, add_special_tokens=False))
             elif isinstance(prompt, list):
@@ -540,9 +540,9 @@ def main(*, run_config=None):
         args.temp, args.name, args.b = orig_temp, orig_name, orig_b
 
         try:
-            print(f"\n{'='*60}")
-            print(f"SWEEP [{si+1}/{len(sweep_configs)}] temp={temp} b={b}")
-            print(f"{'='*60}")
+            write_log_line(f"\n{'='*60}")
+            write_log_line(f"SWEEP [{si+1}/{len(sweep_configs)}] temp={temp} b={b}")
+            write_log_line(f"{'='*60}")
 
             outputs, total_time, metrics = run_benchmark(args, llm, prompts, cur_sampling_params)
 
@@ -582,14 +582,14 @@ def main(*, run_config=None):
                         value.item() if hasattr(value, "item")
                         else value.tolist() if hasattr(value, "tolist")
                         else str(value)))
-                print(f"Output JSON: {output_json}", flush=True)
+                write_log_line(f"Output JSON: {output_json}")
 
-            print(f"Model: {model_name}, Mode: {full_mode}, Total: {total_tokens}tok, Time: {total_time:.2f}s, Total Throughput: {throughput:.2f}tok/s")
+            write_log_line(f"Model: {model_name}, Mode: {full_mode}, Total: {total_tokens}tok, Time: {total_time:.2f}s, Total Throughput: {throughput:.2f}tok/s")
 
             if not args.random and si == 0:
-                print("\n" + "="*80)
-                print("GENERATIONS:")
-                print("="*80)
+                write_log_line("\n" + "="*80)
+                write_log_line("GENERATIONS:")
+                write_log_line("="*80)
 
                 tokenizer = AutoTokenizer.from_pretrained(model_path)
 
@@ -604,19 +604,19 @@ def main(*, run_config=None):
                         display_prompt = original_prompts[i]
                     else:
                         display_prompt = decoded_prompt
-                    print(f"\nPrompt {i+1}: {display_prompt!r}")
-                    print(f"Generation: {output['text']!r}")
-                    print("-" * 40)
+                    write_log_line(f"\nPrompt {i+1}: {display_prompt!r}")
+                    write_log_line(f"Generation: {output['text']!r}")
+                    write_log_line("-" * 40)
 
             log_wandb_metrics(args, metrics, total_tokens, total_time, throughput, model_name, full_mode, cur_run_name)
 
             if args.wandb:
                 wandb.finish()
         except KeyboardInterrupt:
-            print("\nBenchmark interrupted by user")
+            write_log_line("\nBenchmark interrupted by user")
             break
 
-    print(f'Engine exited!')
+    write_log_line(f'Engine exited!')
     sys.exit(0)
 
 

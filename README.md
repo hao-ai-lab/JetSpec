@@ -29,6 +29,19 @@ Decode speed on a GB200 pair at batch size 1 and temperature 0, with the speedup
 | Qwen3.8-27B | GSM8K | 60.3 | 249.6 (4.14x) | **342.4 (5.68x)** |
 | Qwen3.8-27B | MATH-500 | 59.3 | 279.8 (4.72x) | **367.2 (6.20x)** |
 
+### Updated engine
+
+Since the paper, the engine's verify and draft paths are further optimized. The speculative arms share the device verify forward and one verify timer, and DSpark runs its draft kernels. AR decodes through the width-one device path. Qwen3-8B on GSM8K, batch size 1, temperature 0, two B200 GPUs:
+
+| Method | GPUs | tok/s | Round (ms) | Verify (ms) | Round beyond verify (ms) |
+|---|---:|---:|---:|---:|---:|
+| AR | 1 | 279.3 | 3.58 | – | – |
+| DSpark | 1 | 1188.2 | 6.14 | 4.34 | 1.81 |
+| DSpark (target on 2 GPUs) | 2 | 1289.6 | 5.82 | 3.92 | 1.91 |
+| **JetSpec++** | 2 | **1738.7** | **4.60** | **4.33** | **0.27** |
+
+JetSpec++ is 1.46x over DSpark on one GPU and 1.35x over DSpark on two GPUs. Its draft runs on the second GPU during the verify, and its round averages 0.27 ms more than the verify.
+
 ## Supported Models
 
 | Target | Checkpoint | GPUs |
@@ -38,7 +51,7 @@ Decode speed on a GB200 pair at batch size 1 and temperature 0, with the speedup
 
 ## Installation
 
-JetSpec++ runs on Linux with two GPUs that have peer access and needs a CUDA compiler. Install the measured environment for your platform, then the package:
+JetSpec++ runs on Linux with two GPUs that have peer access. The first run compiles kernels, so it needs a CUDA 12.8 toolkit that matches the cu128 PyTorch build: set `CUDA_HOME` to it when the system default is another CUDA version. Install the measured environment for your platform, then the package:
 
 ```bash
 git clone https://github.com/hao-ai-lab/JetSpec.git && cd JetSpec

@@ -1,6 +1,7 @@
 import time
 import torch
 from collections import deque
+from copy import copy
 from transformers import AutoTokenizer
 
 from jetspec.engines.jetspec_plus_plus.runtime.config import Config
@@ -69,6 +70,14 @@ class Scheduler:
     def bms_can_allocate(self, seq: Sequence) -> bool:
         return self.block_manager.can_allocate(seq) and (not self.speculate or self.draft_block_manager.can_allocate(seq))
 
+    def plan_table_lookahead(self, seq):
+        """Reserve the current and next queries without forcing preemption."""
+        width = self.K + 1
+        pages = (seq.num_cached_tokens + width + self.block_size - 1) // self.block_size
+        end = min(self.max_model_len, max(seq.num_tokens + 2 * width, (pages + 1) * self.block_size))
+        lookahead = max(width, end - seq.num_tokens)
+        return lookahead if self.bms_can_append(seq, lookahead, lookahead) else width
+
     # what if we added an option to prefill jit
     def schedule(self) -> tuple[list[Sequence], bool]:
         # prefill
@@ -121,6 +130,8 @@ class Scheduler:
 
         while self.running and num_seqs_decoded < self.max_num_seqs:
             seq = self.running.popleft()
+            if getattr(self, '_verify_plan_table_enabled', False):
+                target_lookahead_len = draft_lookahead_len = self.plan_table_lookahead(seq)
             # print(f"[scheduler] processing seq {seq.seq_id} for decode, num_tokens={seq.num_tokens}", flush=True)
             
             while not self.bms_can_append(seq, target_lookahead_len, draft_lookahead_len):
@@ -142,6 +153,8 @@ class Scheduler:
         return scheduled_seqs, False
 
     def preempt(self, seq: Sequence):
+        if getattr(self, '_verify_round_lean_enabled', False):
+            seq._jetspec_first_unhashed_block = 0
         if self.has_state and self.state is not None:
             self.state.release(seq)
         # print(f"[_preempt] Seq {seq.seq_id}: preempting sequence", flush=True)
@@ -228,6 +241,9 @@ class Scheduler:
     # if finished above, seq.block_table will be [] since it was deallocated()
     def _update_kv_caches(self, seq: Sequence, new_suffix: list[int]):
         """Handle KV cache updates for speculative decoding."""
+        if getattr(self, '_verify_plan_table_enabled', False):
+            # The queued graph can reach reserved pages beyond the accepted suffix.
+            return
         # Calculate required blocks after accepting new_suffix
         required_blocks = (seq.num_tokens + len(new_suffix) + self.block_size - 1) // self.block_size
         
@@ -267,13 +283,14 @@ class Scheduler:
     def _finalize_block(self, block_manager, seq: Sequence, block_table: list[int], block_index: int):
         """Finalize a block by computing its hash and updating the cache."""
         token_ids = seq.block(block_index)
-        prefix = block_manager.blocks[block_table[-2]].hash if len(block_table) > 1 else -1
+        prefix = block_manager.blocks[block_table[block_index - 1]].hash if block_index else -1
         h = block_manager.compute_hash(token_ids, prefix)
-        last_block = block_manager.blocks[block_table[-1]]
-        last_block.update(h, token_ids)
-        block_manager.hash_to_block_id[h] = last_block.block_id
+        block = block_manager.blocks[block_table[block_index]]
+        block.update(h, token_ids)
+        block_manager.hash_to_block_id[h] = block.block_id
 
-    def _update_sequence_metadata(self, seq: Sequence, new_suffix: list[int], recovery_token: int):
+    def _update_sequence_metadata(self, seq: Sequence, new_suffix: list[int], recovery_token: int,
+                                  *, defer_hashes: bool = False):
         new_suffix_len = len(new_suffix)
         assert new_suffix_len >= 1, "ERROR in _update_sequence_metadata: new_suffix_len = 0, should be non-empty"
 
@@ -294,9 +311,26 @@ class Scheduler:
         assert seq.block_table, "ERROR in _update_sequence_metadata: seq.block_table is empty"
         assert seq.draft_block_table, "ERROR in _update_sequence_metadata: seq.draft_block_table is empty"
 
-        # Finalize all blocks that become complete after accepting new_suffix
+        if defer_hashes:
+            snapshot = copy(seq)
+            # The committed prefix is immutable. Proposals only change the tail.
+            snapshot.block_table = list(seq.block_table)
+            snapshot.draft_block_table = list(seq.draft_block_table)
+            if getattr(self, '_verify_round_lean_enabled', False):
+                snapshot._jetspec_first_unhashed_block = getattr(seq, '_jetspec_first_unhashed_block', 0)
+            if not hasattr(self, '_deferred_speculate_hashes'):
+                self._deferred_speculate_hashes = []
+            self._deferred_speculate_hashes.append(snapshot)
+        else:
+            self._finalize_speculate_hashes(seq)
+        if getattr(self, '_verify_round_lean_enabled', False):
+            seq._jetspec_first_unhashed_block = min(len(seq.block_table), seq.num_tokens // self.block_size)
+
+    def _finalize_speculate_hashes(self, seq: Sequence):
+        # Finalize all blocks that became complete after accepting the suffix.
         new_total = seq.num_tokens
-        for block_index in range(len(seq.block_table)):
+        first_block = getattr(seq, '_jetspec_first_unhashed_block', 0)
+        for block_index in range(first_block, len(seq.block_table)):
             if (block_index + 1) * self.block_size <= new_total:
                 # This block is complete
                 target_block = self.block_manager.blocks[seq.block_table[block_index]]
@@ -307,12 +341,25 @@ class Scheduler:
                 if draft_block.hash == -1:
                     self._finalize_block(self.draft_block_manager, seq, seq.draft_block_table, block_index)
 
+    def flush_deferred_speculate_hashes(self):
+        pending = getattr(self, '_deferred_speculate_hashes', ())
+        for seq in pending:
+            self._finalize_speculate_hashes(seq)
+        if pending:
+            pending.clear()
+
+    def postprocess_n1_steady(self, seq, suffix, recovery):
+        """Commit after the N=1 decode loop has checked terminal boundaries."""
+        self._update_kv_caches(seq, suffix)
+        self._update_sequence_metadata(seq, suffix, recovery, defer_hashes=True)
+
     def postprocess_speculate(
         self,
         seqs: list[Sequence],
         new_suffixes: list[list[int]],
         next_recovery_tokens: list[int],
-        eagle_acts: torch.Tensor | None = None
+        eagle_acts: torch.Tensor | None = None,
+        *, defer_hashes: bool = False,
     ):
 
         for i, (seq, new_suffix, next_recovery_token) in enumerate(zip(seqs, new_suffixes, next_recovery_tokens)):
@@ -323,7 +370,8 @@ class Scheduler:
             self._update_kv_caches(seq, new_suffix)
 
             # ---- sequence metadata updates ----
-            self._update_sequence_metadata(seq, new_suffix, next_recovery_token)
+            self._update_sequence_metadata(seq, new_suffix, next_recovery_token,
+                                           defer_hashes=defer_hashes and not finished)
 
             # ---- EAGLE activation updates for next speculation ----
             if eagle_acts is not None:

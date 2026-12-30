@@ -346,6 +346,10 @@ def _chain_body_t5(logits, rejected, q_a, q_b, cap, width, chain):
     if stats is None or argmax is None:
         stats = argmax = None
     selection = {}
+    if (chain.buffers.get('select_bound')
+            and (rows, logits.shape[1], cap, width) in select_radix_fused.CHUNK_BOUND_SHAPES
+            and kernel_value('draft_fuse_sel', '0') == '3'):  # as select_bound_profile_reason qualified it
+        selection['chunk_bound'] = True
     if kernel_value('draft_fuse_sel', '0') in ('2', '3'):
         totals = chain.target('select_totals', (rows, 256), torch.int32, device)
         if totals is None:

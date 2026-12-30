@@ -54,7 +54,7 @@ def parser():
     return result
 
 
-def engine_command(args, schedule, output):
+def engine_command(args, schedule, output, *, tuned_draft=False):
     command = [sys.executable, '-m', 'jetspec.engines.jetspec_plus_plus',
                '--prompts-json', args.prompts_json, '--dataset', args.dataset,
                '--count', str(args.count), '--tokens', str(args.tokens),
@@ -76,6 +76,10 @@ def engine_command(args, schedule, output):
     if schedule != 'ar':
         for knob in args.knob:
             command += ['--knob', knob]
+    elif tuned_draft:
+        from bench.jetspec_plus_plus.paper.protocol import AR_DEVICE, WIDTH_ONE_AR
+        for name, value in {**AR_DEVICE, **WIDTH_ONE_AR}.items():
+            command += ['--knob', f'{name}={value}']
     return command
 
 
@@ -85,18 +89,16 @@ def decode_tok_s(path):
     return measured['decode_tok_s'], read['outputs']
 
 
-def candidates(args):
-    """The kernel family of the visible GPU and its validated JetSpec++ schedules."""
+def candidates(args, family):
+    """The validated JetSpec++ schedules in this kernel family."""
     from jetspec.engines.jetspec_plus_plus.launch import cli
-    host = json.loads(Path(args.host_values).read_text()) if args.host_values else {}
-    family = cli.kernel_family(host.get('cuda_arch') or cli._device_arch(args.devices), host.get('machine'))
-    return family, sorted({s for m, s, e, f in cli.RECIPES
-                           if m == args.model and e == args.engine and f == family and s != 'ar'})
+    return sorted({s for m, s, e, f in cli.RECIPES
+                   if m == args.model and e == args.engine and f == family and s != 'ar'})
 
 
-def choose_schedule(args, output, environment, run):
+def choose_schedule(args, family, output, environment, run):
     """Read a few prompts with every candidate schedule at the same token cap; keep the fastest."""
-    family, schedules = candidates(args)
+    schedules = candidates(args, family)
     if not schedules:
         raise SystemExit(f'no validated {args.engine} schedule for {args.model} on {family}')
     trial = argparse.Namespace(**dict(vars(args), count=min(args.count, args.tune_count)))
@@ -116,9 +118,20 @@ def choose_schedule(args, output, environment, run):
 
 
 def main(argv=None, *, run=subprocess.run):
+    from jetspec.engines.jetspec_plus_plus.launch import cli
+    from jetspec.engines.jetspec_plus_plus.launch.draft_settings import ENGINE_PRESETS
+
     args = parser().parse_args(argv)
+    host = json.loads(Path(args.host_values).read_text()) if args.host_values else {}
+    host_arch = host.get('cuda_arch')
+    cuda_arch = host_arch or cli._device_arch(args.devices)
+    family = cli.kernel_family(cuda_arch, host.get('machine'))
+    if args.model == 'qwen3-8b' and family.startswith('sm100'):
+        if cuda_arch != '10.0':
+            raise ValueError('paired 8B sm100 tuning requires CUDA architecture 10.0')
+        if args.host_values and not host_arch:
+            raise ValueError('paired 8B sm100 tuning requires cuda_arch in --host-values')
     if not any(getattr(args, role) for role in ('target', 'drafter', 'adapter', 'heads_bundle', 'host_values')):
-        from jetspec.engines.jetspec_plus_plus.launch import cli
         target, checkpoint = cli.release_paths(args.model)
         args.target, args.drafter = str(target), str(checkpoint)
         args.adapter, args.heads_bundle = str(checkpoint / 'adapter'), str(checkpoint / 'calibration')
@@ -134,11 +147,14 @@ def main(argv=None, *, run=subprocess.run):
         filter(None, [str(ROOT), os.environ.get('PYTHONPATH')])))
     tuning = None
     if args.schedule == 'auto':
-        args.schedule, tuning = choose_schedule(args, output, environment, run)
+        args.schedule, tuning = choose_schedule(args, family, output, environment, run)
+    recipe = cli.RECIPES.get((args.model, args.schedule, args.engine, family))
+    preset = ENGINE_PRESETS.get(recipe['engine'], {}) if isinstance(recipe, dict) else {}
+    tuned_draft = preset.get('cuda_arch') == cuda_arch
     reads = {}
     for name, schedule in (('ar', 'ar'), ('jetspec_plus_plus', args.schedule)):
         path = output / f'{name}.json'
-        run(engine_command(args, schedule, path), cwd=ROOT, env=environment, check=True)
+        run(engine_command(args, schedule, path, tuned_draft=tuned_draft), cwd=ROOT, env=environment, check=True)
         reads[name] = decode_tok_s(path)
     ar, _ = reads['ar']
     method, outputs = reads['jetspec_plus_plus']

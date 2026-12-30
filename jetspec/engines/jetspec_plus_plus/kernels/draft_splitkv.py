@@ -42,7 +42,9 @@ def a256_enabled(q, site):
 
 
 if triton is not None:
-    @triton.jit
+    from jetspec.engines.jetspec_plus_plus.kernels.adapter.qk_prologue import norm_rotary
+
+    @triton.jit(do_not_specialize=['raw_qr'])
     def _splitkv_partials(Q, K, V, Mask, Length, Count, Packed, P, M, S,
                   QH: tl.constexpr, QR: tl.constexpr, QD: tl.constexpr,
                   KH: tl.constexpr, KR: tl.constexpr, KD: tl.constexpr,
@@ -51,7 +53,9 @@ if triton is not None:
                   HEADS: tl.constexpr, GROUPS: tl.constexpr,
                   ROWS: tl.constexpr, KEYS: tl.constexpr, DIM: tl.constexpr,
                   SCALE: tl.constexpr, MODE: tl.constexpr, PREFIX: tl.constexpr,
-                  CHUNK: tl.constexpr, ROW_TILE: tl.constexpr = 16):
+                  CHUNK: tl.constexpr, ROW_TILE: tl.constexpr = 16,
+                  QWeight=None, Cos=None, Sin=None, Positions=None,
+                  raw_qr=0, QEPS: tl.constexpr = 0.):
         if DIM == 256:
             # Adjacent row tiles share the same K/V chunk in L2.
             tile, head, split = tl.program_id(0), tl.program_id(1), tl.program_id(2)
@@ -60,8 +64,13 @@ if triton is not None:
         row = tile * ROW_TILE + tl.arange(0, ROW_TILE)
         dim = tl.arange(0, DIM)
         lane = tl.arange(0, 64)
-        q = tl.load(Q + head * QH + row[:, None] * QR + dim[None, :] * QD,
-                    row[:, None] < ROWS, other=0)
+        if QWeight is None:
+            q = tl.load(Q + head * QH + row[:, None] * QR + dim[None, :] * QD,
+                        row[:, None] < ROWS, other=0)
+        else:
+            position = row if Positions is None else tl.load(Positions + row, row < ROWS, other=0)
+            q = norm_rotary(Q, QWeight, Cos, Sin, head * QH + row * raw_qr, position, dim,
+                            row < ROWS, QEPS)
         peak = tl.full((ROW_TILE,), -float('inf'), tl.float32)
         denom = tl.full((ROW_TILE,), 0., tl.float32)
         accum = tl.full((ROW_TILE, DIM), 0., tl.float32)
@@ -288,8 +297,14 @@ def bucket_policy(dim, rows, keys):
 
 
 def attend(q, k, v, scale, *, mode, mask=None, length=None, count=None,
-           prefix=0, packed=None, out=None, gate=None):
-    """Attend [1,H,R,D] with a dense, device-length, or packed-bit mask."""
+           prefix=0, packed=None, out=None, gate=None, q_rope=None):
+    """Attend [1,H,R,D] with a dense, device-length, or packed-bit mask.
+
+    q_rope = (weight, cos, sin, positions, eps) runs the Q head norm and rotary in the partials kernel's
+    prologue (kernels/adapter/qk_prologue.norm_rotary): a D128 form that reads unit-stride rows, and the gated
+    D256 launch has no prologue, so any other layout raises instead of attending an unnormalized Q."""
+    if q_rope is not None and (q.ndim != 4 or q.shape[-1] != 128 or q.stride(-1) != 1 or gate is not None):
+        raise ValueError('draft split-KV Q prologue requires D128 unit-stride rows and no gate')
     from jetspec.engines.jetspec_plus_plus.kernels.len_attention import _merge
     from jetspec.engines.jetspec_plus_plus.runtime.kernel_profiles import kernel_value
     from jetspec.engines.jetspec_plus_plus.kernels.nvfp4.producers import attention_activation, _arguments
@@ -345,14 +360,20 @@ def attend(q, k, v, scale, *, mode, mask=None, length=None, count=None,
             ROW_TILE=tile, KV_TILE=launch27[2], num_warps=launch27[3],
             num_stages=launch27[4], enable_fp_fusion=False)
     else:
+        qh, qr, qd = q.stride()[1:]
+        prologue = {}
+        if q_rope is not None:
+            weight, cos, sin, positions, eps = q_rope
+            prologue = dict(QWeight=weight, Cos=cos, Sin=sin, Positions=positions, QEPS=eps, raw_qr=qr)
+            qr = 0  # The prologue shares a specialization across packed W5 row strides.
         _splitkv_partials[grid](
             q, k, v, dummy if mask is None else mask, dummy if length is None else length,
             dummy if count is None else count, dummy if packed is None else packed,
-            partial, peak, denom, *q.stride()[1:], *k.stride()[1:], *v.stride()[1:],
+            partial, peak, denom, qh, qr, qd, *k.stride()[1:], *v.stride()[1:],
             *mask_strides, heads, heads // k.shape[1], rows, keys, dim, scale,
             modes[mode], prefix, chunk, ROW_TILE=tile,
             num_warps=4 if policy is None else policy[2],
-            num_stages=2 if policy is None else policy[3], enable_fp_fusion=False)
+            num_stages=2 if policy is None else policy[3], enable_fp_fusion=False, **prologue)
     extra = ({'BATCHED': True} if produced is not None and
              kernel_value('draft_fuse_am', '0') == '2' else {})
     if gate is not None:

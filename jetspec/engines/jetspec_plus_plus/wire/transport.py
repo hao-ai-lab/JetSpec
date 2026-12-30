@@ -30,6 +30,7 @@ class ChainCommandInbox:
         self.store = store
         self.transport = transport
         self.pair_check = setting(self, 'engine.engine_settings.pair_outcome_push_check', '0') == "1"
+        self._refresh_on_ready = setting(self, 'engine.engine_settings.pair_refresh_while_waiting', '0') != "1"
         self.pair_source = "tcp"
         self.next_id = 0
         self.last_outcome = None
@@ -37,6 +38,7 @@ class ChainCommandInbox:
         self.last_raw_command = None
         self.last_command_id = None
         self.last_header_mismatch = False
+        self.retirement_refresh = None
 
     def next(self) -> tuple[int, str]:
         from jetspec.engines.jetspec_plus_plus.serving.settings import setting
@@ -67,7 +69,13 @@ class ChainCommandInbox:
                     raise TimeoutError(f"pair command {command_id} missing after EOS")
                 time.sleep(0)
         if self.transport is not None and self.pair_source == "push":
-            words = self.transport.poll(command_id)
+            if self.retirement_refresh is None:
+                words = self.transport.poll(command_id)
+            elif self._refresh_on_ready:
+                words = self.transport.poll(command_id, on_wait=self.retirement_refresh)
+            else:
+                words = self.transport.poll(command_id, on_wait=self.retirement_refresh,
+                                            refresh_on_ready=False)
             if words[OutcomeOffset.CMD] != 1 or words[OutcomeOffset.ROUND] < 0:
                 raise RuntimeError("pushed chain outcome has an invalid packet")
             eos = int(words[OutcomeOffset.EOS_FLAG])
@@ -97,7 +105,11 @@ class ChainCommandInbox:
             if eos:
                 self.pair_source = "boundary"
             return command_id, "outcome"
+        if self.retirement_refresh is not None:
+            self.retirement_refresh()
         command = self.store.get(f"{CHAIN_COMMAND_PREFIX}{command_id}").decode("ascii")
+        if self.retirement_refresh is not None:
+            self.retirement_refresh()
         self.last_raw_command = command
         self.last_outcome = None
         self.last_eos = None

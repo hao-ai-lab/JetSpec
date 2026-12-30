@@ -137,7 +137,8 @@ def w1_linear(linear, x, *, activation=None):
     out = w4a8_linear(x.reshape(-1, x.shape[-1]), linear._verify_w1_pack, bias,
                       config=layout.config, x_fp8=q, x_scale=sf)
     if linear.layout == 'row' and linear.tp_size > 1:
-        torch.distributed.all_reduce(out, group=linear.tp_group)
+        from jetspec.engines.jetspec_plus_plus.models import tp_reduce
+        out = tp_reduce.all_reduce(out, linear.tp_group)
     return out.view(*x.shape[:-1], out.shape[-1])
 
 

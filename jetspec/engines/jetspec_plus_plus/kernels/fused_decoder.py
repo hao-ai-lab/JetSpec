@@ -518,6 +518,26 @@ if triton is not None:
             NORM_OFFSET, REDUCE_THREADS, ULP_STATS, None, (), (), (), None, (), (), ())
 
     @triton.jit
+    def _w5_append_pre_norm(u, update, residual, unit, append, output, state,
+                            ROWS: tl.constexpr, APPEND_ROWS: tl.constexpr,
+                            APPEND_STRIDE: tl.constexpr, APPEND_FEATURE_STRIDE: tl.constexpr,
+                            WIDTH: tl.constexpr, EPS: tl.constexpr, BLOCK: tl.constexpr,
+                            PENDING: tl.constexpr):
+        row = tl.program_id(0)
+        if row < ROWS:
+            _ew_pre_norm_kernel(u, update, residual, u, unit, unit,
+                output + APPEND_ROWS * WIDTH, state, output, append, unit,
+                0, 1, 0, False, ROWS, WIDTH, EPS, EPS, PENDING, False, BLOCK)
+        else:
+            col = tl.arange(0, BLOCK)
+            values = tl.load(append + (row - ROWS) * APPEND_STRIDE + col * APPEND_FEATURE_STRIDE,
+                             col < WIDTH, other=0).to(tl.float32)
+            scale = tl.rsqrt(tl.sum(values * values, 0) / WIDTH + EPS)
+            normalized = (values * scale).to(tl.bfloat16)
+            weight = tl.load(unit + col, col < WIDTH, other=0)
+            tl.store(output + (row - ROWS) * WIDTH + col, normalized * weight, col < WIDTH)
+
+    @triton.jit
     def _ew_pre_norm_w1_kernel(input_ptr, update_ptr, residual_ptr, window_ptr,
                             input_weight_ptr, kv_weight_ptr, normalized_ptr,
                             state_ptr, kv_ptr, append_ptr, stream_ptr,
@@ -1330,6 +1350,20 @@ def ew_pre_norm(u: torch.Tensor, window: torch.Tensor, input_weight: torch.Tenso
     return normalized, state, sources
 
 
+def folded_append_pre_norm(u, unit, eps, pending, append):
+    """Normalize strided prefix taps and query rows into the packed W5 input."""
+    rows, width = u.shape
+    append_rows = append.shape[0]
+    state = u if pending is None else torch.empty_like(u)
+    update, residual = (u, u) if pending is None else pending
+    output = u.new_empty((append_rows + rows, width))
+    launch_cached(_w5_append_pre_norm, (append_rows + rows,),
+        (u, update, residual, unit, append, output, state, rows, append_rows,
+         *append.stride(), width, eps, triton.next_power_of_2(width), pending is not None),
+        num_warps=8, enable_fp_fusion=False)
+    return output, state
+
+
 def _module_reduce_threads(width, rows):
     """PyTorch float ReduceConfig for the served contiguous last-dimension means."""
     dim0 = width // 4 if width > 128 else width
@@ -1592,6 +1626,17 @@ def fast_kv_postprocess(projected_key: torch.Tensor, projected_value: torch.Tens
             num_warps=4, enable_fp_fusion=False,
         )
     return key, value
+
+
+def refresh_post_norm(update, residual, weight, eps):
+    """Fuse the residual add and post-attention norm on small BF16 refresh rows."""
+    update, residual = update.contiguous(), residual.contiguous()
+    rows, width = update.shape
+    normalized, state = torch.empty_like(update), torch.empty_like(residual)
+    launch_cached(_fast_add_rms_norm_kernel, (rows,),
+        (update, residual, weight, normalized, state, rows, width, eps, width),
+        num_warps=8, enable_fp_fusion=False)
+    return normalized, state
 
 
 def fast_add_rms_norm(update: torch.Tensor, residual: torch.Tensor,
@@ -1952,6 +1997,7 @@ _LOOP_EXTENSION = None
 _LOOP_CUDA = r"""
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_bf16.h>
@@ -2280,8 +2326,56 @@ void c1_k_norm_rotary_cache(torch::Tensor key, torch::Tensor value, torch::Tenso
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+struct C1AppendCache {
+  const __nv_bfloat16 *key, *value, *weights;
+  const int64_t *slots, *positions;
+  int blocks;
+  int64_t input_block_stride, input_token_stride, cache_block_stride;
+};
+
+// Replay the four-warp Triton prefix writer's reduction within one CUDA warp.
+__device__ __forceinline__ void c1_append_rope128(
+    const __nv_bfloat16* key, const __nv_bfloat16* weight,
+    const __nv_bfloat16* cos, const __nv_bfloat16* sin, float eps,
+    int lane, __nv_bfloat16 out[4]) {
+  float values[4], sums[4];
+#pragma unroll
+  for (int item = 0; item < 4; ++item) {
+    const float value = __bfloat162float(key[lane + item * 32]);
+    values[item] = value;
+    const float square = __fmul_rn(value, value);
+    float sum = __fmaf_rn(value, value, __shfl_xor_sync(0xffffffff, square, 16));
+#pragma unroll
+    for (int offset = 8; offset >= 1; offset /= 2) {
+      sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffff, sum, offset));
+    }
+    sums[item] = __shfl_sync(0xffffffff, sum, 0);
+  }
+  const float sum = __fadd_rn(__fadd_rn(sums[0], sums[2]), __fadd_rn(sums[1], sums[3]));
+  const float mean_eps = __fadd_rn(__fmul_rn(sum, 1.0f / 128.0f), eps);
+  float inv;
+  asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(inv) : "f"(mean_eps));
+  __nv_bfloat16 normalized[4];
+#pragma unroll
+  for (int item = 0; item < 4; ++item) {
+    normalized[item] = __float2bfloat16_rn(__fmul_rn(values[item], inv));
+  }
+#pragma unroll
+  for (int item = 0; item < 4; ++item) {
+    const int column = lane + item * 32;
+    const int pair = item ^ 2;
+    const __nv_bfloat16 pair_weight = weight[lane + pair * 32];
+    const __nv_bfloat16 rotated = item < 2
+        ? __hfma(__hneg(pair_weight), normalized[pair], __float2bfloat16_rn(0.0f))
+        : __hmul(pair_weight, normalized[pair]);
+    const __nv_bfloat16 weighted = __hmul(normalized[item], weight[column]);
+    out[item] = __hfma(weighted, cos[column], __hmul(rotated, sin[column]));
+  }
+}
+
 // The refresh projections are independent: process their Q and K rows in one
 // launch, using exactly the two existing kernels' per-warp arithmetic helpers.
+template<bool FOLD_APPEND>
 __global__ void c1_qk_norm_rotary_cache_kernel(
     const __nv_bfloat16* __restrict__ query, const __nv_bfloat16* __restrict__ key,
     const __nv_bfloat16* __restrict__ value, const __nv_bfloat16* __restrict__ q_weight,
@@ -2291,10 +2385,42 @@ __global__ void c1_qk_norm_rotary_cache_kernel(
     const int64_t* __restrict__ start_slot, int tokens, int heads, int kv_heads,
     int groups, int64_t query_in_token_stride, int64_t in_token_stride, int64_t out_token_stride,
     int64_t out_head_stride, int64_t query_token_stride, int64_t query_head_stride,
-    float q_eps, float k_eps, const int64_t* __restrict__ rotary_positions) {
+    float q_eps, float k_eps, const int64_t* __restrict__ rotary_positions,
+    C1AppendCache append) {
   const int program = blockIdx.x * blockDim.y + threadIdx.y;
   const int query_rows = tokens * heads;
-  if (program >= query_rows + tokens * kv_heads) return;
+  const int window_end = query_rows + tokens * kv_heads;
+  if (program >= window_end) {
+    if constexpr (FOLD_APPEND) {
+      const int flat = program - window_end;
+      if (flat >= append.blocks * tokens * kv_heads) return;
+      const int block = flat / (tokens * kv_heads);
+      const int token = flat % tokens;
+      const int head = flat / tokens % kv_heads;
+      const int64_t slot = append.slots[token];
+      // The later window writer owns overlapping rows of this layer.
+      if (block == 0 && start_slot[0] <= slot && slot < start_slot[0] + tokens) return;
+      const int lane = threadIdx.x;
+      const int64_t base = block * append.input_block_stride
+                          + token * append.input_token_stride + head * 128;
+      const int64_t rotary = append.positions[token] * 128;
+      __nv_bfloat16 rotated[4];
+      c1_append_rope128(append.key + base, append.weights + block * 128,
+                        cos + rotary, sin + rotary, k_eps, lane, rotated);
+      const int64_t target = block * append.cache_block_stride + slot * out_token_stride
+                             + head * groups * out_head_stride;
+#pragma unroll
+      for (int item = 0; item < 4; ++item) {
+        const __nv_bfloat16 v = append.value[base + lane + item * 32];
+        for (int repeat = 0; repeat < groups; ++repeat) {
+          const int64_t repeated = target + repeat * out_head_stride + lane + item * 32;
+          key_out[repeated] = rotated[item];
+          value_out[repeated] = v;
+        }
+      }
+    }
+    return;
+  }
   const bool is_query = program < query_rows;
   const int flat = is_query ? program : program - query_rows;
   const int token = is_query ? flat / heads : flat % tokens;
@@ -2337,13 +2463,41 @@ void c1_qk_norm_rotary_cache(torch::Tensor query, torch::Tensor key, torch::Tens
                              int64_t tokens, int64_t heads, int64_t kv_heads,
                              int64_t groups, double q_eps, double k_eps,
                              std::optional<torch::Tensor> start, int64_t requested_warps,
-                             std::optional<torch::Tensor> rotary_positions) {
+                             std::optional<torch::Tensor> rotary_positions,
+                             std::optional<std::vector<torch::Tensor>> append) {
   const int64_t* start_slot = nullptr;
   if (start.has_value()) {
     TORCH_CHECK(start->scalar_type() == at::kLong && start->is_cuda(), "C1 QK start slot");
     start_slot = start->data_ptr<int64_t>();
   }
-  const int programs = static_cast<int>(tokens * (heads + kv_heads));
+  int programs = static_cast<int>(tokens * (heads + kv_heads));
+  C1AppendCache folded{};
+  if (append.has_value()) {
+    TORCH_CHECK(append->size() == 7 && start.has_value() && rotary_positions.has_value(),
+                "C1 QK append requires table-backed query caches");
+    const auto& ap = *append;
+    TORCH_CHECK(ap[0].dim() == 3 && ap[0].sizes() == ap[1].sizes()
+                && ap[0].strides() == ap[1].strides() && ap[0].stride(2) == 1
+                && ap[0].size(1) == tokens && ap[0].size(2) == kv_heads * 128
+                && ap[2].is_contiguous() && ap[2].numel() == ap[0].size(0) * 128
+                && ap[3].is_contiguous() && ap[3].numel() == tokens
+                && ap[4].is_contiguous() && ap[4].numel() == tokens
+                && ap[5].dim() == 5 && ap[5].size(0) == ap[0].size(0)
+                && ap[5].strides() == ap[6].strides() && ap[5].sizes() == ap[6].sizes()
+                && ap[5].data_ptr() == key_out.data_ptr() && ap[6].data_ptr() == value_out.data_ptr()
+                && ap[5].stride(2) == key_out.stride(1) && ap[5].stride(3) == key_out.stride(0),
+                "C1 QK append cache geometry");
+    for (const auto& operand : ap) {
+      TORCH_CHECK(operand.device() == query.device(), "C1 QK append cache device");
+    }
+    folded = {
+        reinterpret_cast<const __nv_bfloat16*>(ap[0].data_ptr<at::BFloat16>()),
+        reinterpret_cast<const __nv_bfloat16*>(ap[1].data_ptr<at::BFloat16>()),
+        reinterpret_cast<const __nv_bfloat16*>(ap[2].data_ptr<at::BFloat16>()),
+        ap[3].data_ptr<int64_t>(), ap[4].data_ptr<int64_t>(), static_cast<int>(ap[0].size(0)),
+        ap[0].stride(0), ap[0].stride(1), ap[5].stride(0)};
+    programs += folded.blocks * tokens * kv_heads;
+  }
   const auto stream = at::cuda::getCurrentCUDAStream(query.device().index());
   int warps = 16;
   if (tokens == 16) {
@@ -2351,7 +2505,9 @@ void c1_qk_norm_rotary_cache(torch::Tensor query, torch::Tensor key, torch::Tens
                 "C1 QK warps must be 4, 8 or 16");
     warps = static_cast<int>(requested_warps);
   }
-  c1_qk_norm_rotary_cache_kernel<<<(programs + warps - 1) / warps, dim3(32, warps), 0, stream>>>(
+  auto launch = [&](auto append_mode) {
+    c1_qk_norm_rotary_cache_kernel<decltype(append_mode)::value>
+        <<<(programs + warps - 1) / warps, dim3(32, warps), 0, stream>>>(
       reinterpret_cast<const __nv_bfloat16*>(query.data_ptr()),
       reinterpret_cast<const __nv_bfloat16*>(key.data_ptr()),
       reinterpret_cast<const __nv_bfloat16*>(value.data_ptr()),
@@ -2366,7 +2522,13 @@ void c1_qk_norm_rotary_cache(torch::Tensor query, torch::Tensor key, torch::Tens
       static_cast<int>(groups), query.stride(0), key.stride(0), key_out.stride(0), key_out.stride(1),
       q_out.stride(2), q_out.stride(1),
       static_cast<float>(q_eps), static_cast<float>(k_eps),
-      rotary_positions.has_value() ? rotary_positions->data_ptr<int64_t>() : nullptr);
+      rotary_positions.has_value() ? rotary_positions->data_ptr<int64_t>() : nullptr, folded);
+  };
+  if (append.has_value()) {
+    launch(std::true_type{});
+  } else {
+    launch(std::false_type{});
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -2446,7 +2608,8 @@ void c1_qk_norm_rotary_cache(torch::Tensor query, torch::Tensor key, torch::Tens
                              int64_t tokens, int64_t heads, int64_t kv_heads,
                              int64_t groups, double q_eps, double k_eps,
                              std::optional<torch::Tensor> start, int64_t requested_warps,
-                             std::optional<torch::Tensor> rotary_positions);
+                             std::optional<torch::Tensor> rotary_positions,
+                             std::optional<std::vector<torch::Tensor>> append);
 
 torch::Tensor c1_rms_norm_wide_rows(torch::Tensor input, torch::Tensor weights, double eps);
 
@@ -2665,7 +2828,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
              py::arg("key_out"), py::arg("value_out"), py::arg("tokens"), py::arg("heads"),
              py::arg("kv_heads"), py::arg("groups"), py::arg("q_eps"), py::arg("k_eps"),
              py::arg("start"), py::arg("requested_warps") = 16,
-             py::arg("rotary_positions") = py::none());
+             py::arg("rotary_positions") = py::none(), py::arg("append") = py::none());
 }
 """
 
@@ -2687,6 +2850,7 @@ torch::Tensor c1_refresh_loop(
       && tokens == u.size(0) && real >= 0 && real <= tokens, "refresh loop plan sizes");
   auto norm = ops["norm"].cast<py::object>();
   auto add_norm = ops["add_norm"].cast<py::object>();
+  auto post_norm = ops.contains("post_norm") ? ops["post_norm"].cast<py::object>() : py::none();
   auto silu_mul = ops["silu_mul"].cast<py::object>();
   using norm_fn = torch::Tensor (*)(torch::Tensor, torch::Tensor, double);
   using add_fn = std::vector<torch::Tensor> (*)(torch::Tensor, torch::Tensor, torch::Tensor, double);
@@ -2770,7 +2934,8 @@ torch::Tensor c1_refresh_loop(
           false, 0.0, false, s[5]));
     }
     auto projected = linear(attended.transpose(1, 2).reshape({tokens, -1}), w[7]);
-    auto post = do_add(projected, u, w[8], s[4]);
+    auto post = post_norm.is_none() ? do_add(projected, u, w[8], s[4])
+        : post_norm(projected, u, w[8], s[4]).cast<std::vector<torch::Tensor>>();
     // Separate statements guarantee gate then up (C++ argument order is unspecified).
     auto gate = linear(post[0], w[9]);
     auto up = linear(post[0], w[10]);

@@ -4,6 +4,7 @@ from random import randint
 from typing import List, Optional, Tuple
 from transformers import AutoTokenizer
 from jetspec.engines.jetspec_plus_plus.runtime.paths import resolve_paths
+from jetspec.engines.jetspec_plus_plus.runtime.read_log import write_log_line
 
 
 def _get_snapshot_path(base_path: str) -> str:
@@ -151,13 +152,13 @@ def load_dataset_token_ids(
     """
     dataset_paths = resolve_paths(run_config).DATASET_PATHS
     if dataset_name not in dataset_paths:
-        print(
+        write_log_line(
             f"Warning: Unknown dataset {dataset_name}, falling back to random tokens")
         return None
 
     dataset_file_path = dataset_paths[dataset_name]
     if not os.path.exists(dataset_file_path):
-        print(
+        write_log_line(
             f"Warning: Dataset file not found at {dataset_file_path}, falling back to random tokens")
         return None
 
@@ -187,7 +188,7 @@ def load_dataset_token_ids(
                 prompts.append(truncated_tokens)
         return prompts
     except Exception as e:
-        print(
+        write_log_line(
             f"Warning: Error loading {dataset_name} prompts: {e}, falling back to random tokens")
         return None
 
@@ -204,7 +205,7 @@ def load_all_dataset_token_ids(
     all_prompts: List[List[int]] = []
 
     for dataset_name in datasets:
-        print(
+        write_log_line(
             f"Loading {num_prompts_per_dataset} prompts from {dataset_name}...")
         dataset_prompts = load_dataset_token_ids(
             dataset_name, model_path, num_prompts_per_dataset, input_len,
@@ -212,13 +213,13 @@ def load_all_dataset_token_ids(
         if dataset_prompts is not None:
             all_prompts.extend(dataset_prompts)
         else:
-            print(
+            write_log_line(
                 f"Failed to load {dataset_name}, adding random tokens instead")
             random_prompts = [[randint(0, 10000) for _ in range(
                 input_len)] for _ in range(num_prompts_per_dataset)]
             all_prompts.extend(random_prompts)
 
-    print(f"Total prompts loaded: {len(all_prompts)}")
+    write_log_line(f"Total prompts loaded: {len(all_prompts)}")
     return all_prompts
 
 
@@ -264,7 +265,7 @@ def generate_benchmark_inputs(
             model_path, args.numseqs, args.input_len,
             use_chat_template=use_chat_template, run_config=run_config)
         if not token_ids:
-            print("Warning: All dataset loading failed, falling back to random tokens")
+            write_log_line("Warning: All dataset loading failed, falling back to random tokens")
             token_ids = [[randint(0, 10000) for _ in range(
                 args.input_len)] for _ in range(args.numseqs * 4)]
         return None, token_ids, None

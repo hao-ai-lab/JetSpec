@@ -9,6 +9,10 @@ except ImportError:
     tl = None
 
 
+SUPPORTED_CAPABILITIES = {(10, 0)}
+WIDE_REFRESH_SHAPES = {(4, 16)}  # rows, lanes
+
+
 if triton is not None:
     @triton.jit
     def _compact_head(H, W, IDS, PMAX, PSUM, PTOP, PALT, PALTID, PCURRENT,
@@ -87,3 +91,86 @@ if triton is not None:
         tl.store(TOP + row, top)
         tl.store(ALT + row, alternate)
         tl.store(MARGIN + row, p_new >= p_draft)
+
+
+    @triton.jit
+    def _refresh_best_other(LOGITS, IDS, KEYS, MAXIMA, SUMS, V: tl.constexpr,
+                            SLOTS: tl.constexpr, C: tl.constexpr, TILE: tl.constexpr):
+        from_chunk = tl.program_id(0)
+        row = tl.program_id(1)
+        offset = tl.arange(0, TILE)
+        col = from_chunk * TILE + offset
+        current = tl.load(IDS + row // SLOTS * (SLOTS + 1) + row % SLOTS + 1)
+        raw = tl.load(LOGITS + row * V + col, col < V, other=-float('inf'))
+        # Encode both signed zeros identically before comparing by (logit, -id).
+        bits = raw.to(tl.int16, bitcast=True).to(tl.int32) & 65535
+        bits = tl.where(bits == 32768, 0, bits)
+        ordered = tl.where(bits >= 32768, (~bits) & 65535, bits ^ 32768)
+        packed = ordered * TILE + TILE - 1 - offset
+        best = tl.max(tl.where((col < V) & (col != current), packed, -1), 0)
+        tl.store(KEYS + row * C + from_chunk, best)
+        draft = tl.load(LOGITS + row * V + current).to(tl.float32)
+        # Outside this interval distinct BF16 logits differ by at least 2^-18.
+        # When current is the maximum, that gap survives FP32 softmax rounding.
+        if tl.abs(draft) <= 0.001:
+            values = tl.reshape(raw.to(tl.float32), (TILE // 128, 128))
+            maxima = tl.max(values, 1)
+            base = tl.where(maxima == -float('inf'), 0., maxima)
+            sums = tl.sum(tl.exp(values - base[:, None]), 1)
+            sub = from_chunk * (TILE // 128) + tl.arange(0, TILE // 128)
+            addr = row * tl.cdiv(V, 128) + sub
+            tl.store(MAXIMA + addr, maxima, sub < tl.cdiv(V, 128))
+            tl.store(SUMS + addr, sums, sub < tl.cdiv(V, 128))
+
+    @triton.jit
+    def _refresh_merge_other(LOGITS, IDS, KEYS, MAXIMA, SUMS, TOP, ALT, MARGIN,
+                             V: tl.constexpr, SLOTS: tl.constexpr, C: tl.constexpr,
+                             BLOCK: tl.constexpr, TILE: tl.constexpr, PARTS: tl.constexpr):
+        row = tl.program_id(0)
+        chunk = tl.arange(0, BLOCK)
+        packed = tl.load(KEYS + row * C + chunk, chunk < C, other=-1)
+        code = tl.where(packed >= 0, packed // TILE, -1)
+        token = chunk * TILE + TILE - 1 - (packed & (TILE - 1))
+        best = tl.max(code, 0)
+        alt = tl.min(tl.where(code == best, token, 2147483647), 0)
+        current = tl.load(IDS + row // SLOTS * (SLOTS + 1) + row % SLOTS + 1)
+        a = tl.load(LOGITS + row * V + alt).to(tl.float32)
+        d = tl.load(LOGITS + row * V + current).to(tl.float32)
+        top = tl.where((a > d) | ((a == d) & (alt < current)), alt, current)
+        margin = a >= d
+        if (a < d) & (tl.abs(d) <= 0.001) & (d - a < 1.e-5):
+            idx = tl.arange(0, PARTS)
+            addr = row * tl.cdiv(V, 128) + idx
+            maxima = tl.load(MAXIMA + addr, idx < tl.cdiv(V, 128), other=-float('inf'))
+            sums = tl.load(SUMS + addr, idx < tl.cdiv(V, 128), other=0.)
+            denom = tl.sum(sums * tl.exp(maxima - d), 0)
+            margin = tl.exp(a - d) / denom >= 1. / denom
+        tl.store(TOP + row, top)
+        tl.store(ALT + row, alt)
+        tl.store(MARGIN + row, margin & (tl.abs(tl.maximum(a, d)) != float('inf')))
+
+
+def compact_gemm(lm_head, hidden, _weight, ids, storage, *, wide_tiles=False):
+    """Project dense BF16 logits and reduce them with the compact refresh epilogue."""
+    logits = lm_head(hidden)
+    rows, vocab = logits.shape
+    slots = ids.shape[1] - 1
+    partials, outputs = storage
+    # Both reductions address the packed prefix of the capture's scratch.
+    if wide_tiles:
+        tile = 2048
+        chunks = triton.cdiv(vocab, tile)
+        maxima, sums, keys = partials[:3]
+        _refresh_best_other[(chunks, rows)](logits, ids, keys, maxima, sums, vocab,
+                                            slots, chunks, tile, num_warps=4)
+        _refresh_merge_other[(rows,)](logits, ids, keys, maxima, sums, *outputs, vocab,
+                                      slots, chunks, triton.next_power_of_2(chunks), tile,
+                                      triton.next_power_of_2(triton.cdiv(vocab, 128)), num_warps=4)
+        return outputs
+    bm, bn = 16, 128
+    chunks = triton.cdiv(vocab, bn)
+    _compact_head[(triton.cdiv(rows, bm), chunks)](
+        logits, logits, ids, *partials, rows, vocab, 0, 0, 0,
+        slots, chunks, bm, bn, 64, FROM_LOGITS=True, num_warps=4, num_stages=4)
+    _compact_merge[(rows,)](*partials, *outputs, chunks, triton.next_power_of_2(chunks), num_warps=4)
+    return outputs

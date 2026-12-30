@@ -22,6 +22,9 @@ except ImportError:
     triton = None
 
 
+CHUNK_BOUND_SHAPES = {(16, 151936, 32, 49)}  # rows, vocab, cap, width
+
+
 if triton is not None:
     from jetspec.engines.jetspec_plus_plus.kernels.decoder.decoder_select import _radix_hist
     from jetspec.engines.jetspec_plus_plus.kernels.decoder.decoder_select import _bf16_key
@@ -61,7 +64,8 @@ if triton is not None:
     @triton.jit
     def _finish0(PARTS, WINNERS, HIST, PREFIX, REJECTED, TOP1, STATS, ARGMAX,
                  ROWS: tl.constexpr, C: tl.constexpr, BLOCK: tl.constexpr,
-                 WIDTH: tl.constexpr, SLAB: tl.constexpr = 0, ATOMIC: tl.constexpr = False):
+                 WIDTH: tl.constexpr, SLAB: tl.constexpr = 0, ATOMIC: tl.constexpr = False,
+                 CHUNK_BOUND: tl.constexpr = False, COUNTER=0):
         row = tl.program_id(0)
         chunk = tl.arange(0, BLOCK)
         valid = chunk < C
@@ -83,7 +87,18 @@ if triton is not None:
         tl.store(STATS + 3 * ROWS + row, kept_total)
         tl.store(ARGMAX + row, winner)
         tl.store(TOP1 + row, winner == tl.load(REJECTED + row))
-        _hist_threshold(HIST, PREFIX, row, C, BLOCK, WIDTH, 0, SLAB, ATOMIC)
+        if CHUNK_BOUND:
+            # WIDTH distinct chunks each contribute a live token at or above this bound.
+            ordered = tl.sort(kept_tops, descending=True)
+            lower = tl.sum(tl.where(chunk == WIDTH - 1, ordered, 0.), 0)
+            cutoff = _probability(lower, kept_top, kept_total)
+            tl.store(PREFIX + row * 3 + 2, cutoff.to(tl.int32, bitcast=True))
+            # Compare after rounding so fp32 ties (including zero) stay eligible.
+            live = _probability(kept_tops, kept_top, kept_total) >= cutoff
+            tl.store(HIST + row * C + chunk, live.to(tl.int32), valid)
+            tl.store(COUNTER + row, 0)
+        else:
+            _hist_threshold(HIST, PREFIX, row, C, BLOCK, WIDTH, 0, SLAB, ATOMIC)
 
     @triton.jit
     def _finish1(HIST, PREFIX, STATS, ROWS: tl.constexpr, C: tl.constexpr,
@@ -166,8 +181,21 @@ if triton is not None:
                 tl.atomic_add(COUNTER + row, SMALL + 1, sem='relaxed')
 
 
+    @triton.jit
+    def _emit_bound(LOGITS, REJECTED, STATS, PREFIX, KEYS, ACTIVE, COUNTER, COMPACT_KEYS,
+                    ROWS: tl.constexpr, V: tl.constexpr, C: tl.constexpr, TOP: tl.constexpr,
+                    TILE: tl.constexpr, ID_BITS: tl.constexpr, ID_MASK: tl.constexpr,
+                    SMALL: tl.constexpr):
+        idx = tl.program_id(0) * C + tl.program_id(1)
+        if tl.load(ACTIVE + idx):
+            _emit(LOGITS, REJECTED, STATS, PREFIX, KEYS, ROWS, V, C, TOP, TILE,
+                  ID_BITS, ID_MASK, COUNTER, COMPACT_KEYS, SMALL)
+        else:
+            tl.store(KEYS + idx * TOP + tl.arange(0, TOP), -9223372036854775807)
+
+
 def select(logits, rejected, q_a, q_b, cap, width, *, copy=None, stats=None,
-           argmax=None, out=None, totals=None, counter=None, debug=False):
+           argmax=None, out=None, totals=None, counter=None, debug=False, chunk_bound=False):
     """Return (ids, p64, pack, stats, argmax) using six capture-safe launches.
 
     Caller checks select_stats.available and supplies the optional T4 handoffs.
@@ -180,6 +208,9 @@ def select(logits, rejected, q_a, q_b, cap, width, *, copy=None, stats=None,
     slab = 8 if kernel_value('draft_fuse_sf', '0') == '1' else 0
     mode = kernel_value('draft_fuse_sel', '0')
     small = 128 if mode in ('1', '3') else 0
+    if chunk_bound and not small:
+        # The chunk-bound finish and emit write the compact counter and keys only the compact emit allocates.
+        raise ValueError('chunk_bound requires draft_fuse_sel 1 or 3 (the compact emit)')
     atomic = mode in ('2', '3')
     rows, vocab = logits.shape
     device = logits.device
@@ -188,7 +219,7 @@ def select(logits, rejected, q_a, q_b, cap, width, *, copy=None, stats=None,
     block = triton.next_power_of_2(chunks)
     scratch = lambda shape: torch.empty(shape, device=device, dtype=torch.int32)
     hist = scratch((rows, 256) if atomic else (rows, chunks, 256))
-    if atomic:
+    if atomic and not chunk_bound:
         # The served chain supplies zeros allocated outside capture. Standalone
         # callers initialize their own buffer; never trust graph-pool empty memory.
         if totals is None:
@@ -215,13 +246,23 @@ def select(logits, rejected, q_a, q_b, cap, width, *, copy=None, stats=None,
         # Only launch geometry changes; stats retain their served reduction tree.
         emit_tile = 1024
         hist_warps = 2
+    if chunk_bound:
+        emit_tile = tile
     emit_chunks = triton.cdiv(vocab, emit_tile)
     top = triton.next_power_of_2(width)
     keys = torch.empty((rows, emit_chunks * top), device=device, dtype=torch.int64)
     values = torch.empty((rows, width), device=device, dtype=torch.float32)
     ids = torch.empty((rows, width), device=device, dtype=torch.long)
     id_bits = max(1, (vocab - 1).bit_length())
-    if atomic:
+    if chunk_bound:
+        active = scratch((rows, chunks))
+        _stats[(rows, chunks)](logits, rejected, logits if copy is None else copy, parts, winners,
+                               active, vocab, chunks, tile, copy is not None, HISTOGRAM=False,
+                               num_warps=4, enable_fp_fusion=False)
+        _finish0[(rows,)](parts, winners, active, prefix, rejected, top1, stats, argmax,
+                          rows, chunks, block, width, CHUNK_BOUND=True, COUNTER=counter,
+                          num_warps=8, enable_fp_fusion=False)
+    elif atomic:
         _stats[(rows, chunks)](logits, rejected, logits if copy is None else copy, parts, winners,
                                totals, vocab, chunks, tile, copy is not None,
                                TOTAL1=hist, COUNTER=counter if small else 0, ATOMIC=True,
@@ -243,11 +284,16 @@ def select(logits, rejected, q_a, q_b, cap, width, *, copy=None, stats=None,
         _finish1[(rows,)](hist, prefix, stats, rows, chunks, block, width,
                           SLAB=slab, COUNTER=counter if small else 0, COMPACT=small,
                           num_warps=8, enable_fp_fusion=False)
-    _emit[(rows, emit_chunks)](logits, rejected, stats, prefix, keys, rows, vocab,
-                               emit_chunks, top, emit_tile, id_bits, (1 << id_bits) - 1,
-                               COUNTER=counter if small else 0,
-                               COMPACT_KEYS=compact if small else 0, SMALL=small,
-                               num_warps=4, enable_fp_fusion=False)
+    if chunk_bound:
+        _emit_bound[(rows, chunks)](logits, rejected, stats, prefix, keys, active, counter, compact,
+                                    rows, vocab, chunks, top, tile, id_bits, (1 << id_bits) - 1,
+                                    small, num_warps=4, enable_fp_fusion=False)
+    else:
+        _emit[(rows, emit_chunks)](logits, rejected, stats, prefix, keys, rows, vocab,
+                                   emit_chunks, top, emit_tile, id_bits, (1 << id_bits) - 1,
+                                   COUNTER=counter if small else 0,
+                                   COMPACT_KEYS=compact if small else 0, SMALL=small,
+                                   num_warps=4, enable_fp_fusion=False)
     ids, p64, pack = select_post(values, ids, top1, q_a, q_b, cap, vocab,
                                  candidate_keys=keys, out=out,
                                  compact_keys=compact if small else None,

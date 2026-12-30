@@ -12,6 +12,7 @@ from jetspec.engines.jetspec_plus_plus.wire.contract import OutcomePacket
 from jetspec.engines.jetspec_plus_plus.wire.contract import TokenBuffers
 from jetspec.engines.jetspec_plus_plus.wire.contract import outcome_message_views
 from jetspec.engines.jetspec_plus_plus.wire.contract import rng_words
+from jetspec.engines.jetspec_plus_plus.runtime.read_log import write_log_line
 
 class PublishedRowRing:
     """Three reusable device snapshots, indexed by published round modulo 3."""
@@ -266,7 +267,7 @@ class ChainRngTable:
             if mismatches:
                 rows, fallback = loop, True
             assert torch.equal(rows, loop)
-            print(f"CHAIN_ADMIT_RNG_ONE_DRAW_CHECK mismatch={mismatches} fallback={int(fallback)}")
+            write_log_line(f"CHAIN_ADMIT_RNG_ONE_DRAW_CHECK mismatch={mismatches} fallback={int(fallback)}")
         if one_draw and torch.device(device).type == "cuda":
             self.rows = rows.pin_memory().to(device=device, non_blocking=True)
         else:
