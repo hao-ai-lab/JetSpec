@@ -43,6 +43,8 @@ def parser():
     result.add_argument('--count', type=int, default=32)
     result.add_argument('--tokens', type=int, default=2048)
     result.add_argument('--devices', default='0,1')
+    result.add_argument('--cpu-pin', default='auto', metavar='auto|off|A-B;C-D',
+                        help='CPU affinity for tuning and both reads; AR uses the first range')
     result.add_argument('--stop-at-eos', choices=('on', 'off'), default='on',
                         help='end each prompt at EOS (default); off runs to --tokens')
     result.add_argument('--cache-root', default=os.environ.get('JSPP_CACHE_ROOT') or str(
@@ -59,7 +61,8 @@ def engine_command(args, schedule, output, *, tuned_draft=False):
                '--prompts-json', args.prompts_json, '--dataset', args.dataset,
                '--count', str(args.count), '--tokens', str(args.tokens),
                '--devices', args.devices, '--output-json', str(output),
-               '--stop-at-eos', args.stop_at_eos]
+               '--stop-at-eos', args.stop_at_eos,
+               '--cpu-pin', args.cpu_pin.split(';', 1)[0] if schedule == 'ar' else args.cpu_pin]
     command += ['--model', args.model]
     if schedule:
         command += ['--schedule', schedule]

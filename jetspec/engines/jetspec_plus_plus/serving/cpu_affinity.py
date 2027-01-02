@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import warnings
 
 
 def cpu_list(text):
@@ -47,6 +48,20 @@ def gpu_pci_bus_id(uuid):
     return bus[-12:]
 
 
+def _cpu_blocks(cpus, count):
+    # A job's mask can have holes. Try smaller widths before giving up on pinning.
+    for size in range(min(12, len(cpus) // count), 0, -1):
+        blocks = []
+        for start in range(len(cpus) - size + 1):
+            if blocks and cpus[start] <= blocks[-1][-1]:
+                continue
+            if cpus[start + size - 1] - cpus[start] == size - 1:
+                blocks.append(cpus[start:start + size])
+                if len(blocks) == count:
+                    return blocks
+    return []
+
+
 def plan_cpu_pin(mode, gpu_uuids, placement, ranks, *, sysfs=Path("/sys"), pci_buses=None):
     """Choose equal contiguous blocks, in CPU-list order, after reserving 12 per node."""
     if mode not in ("auto", "off"):
@@ -77,25 +92,20 @@ def plan_cpu_pin(mode, gpu_uuids, placement, ranks, *, sysfs=Path("/sys"), pci_b
         gpu_nodes.append(node)
     rank_nodes = [gpu_nodes[min(rank, 1) if placement == "pair" else 0] for rank in range(ranks)]
     entries = [None] * ranks
+    allowed = os.sched_getaffinity(0)
     for node in sorted(set(rank_nodes)):
         node_ranks = [rank for rank, local in enumerate(rank_nodes) if local == node]
+        # Reserve the node's first 12 CPUs, not the first 12 in the job allocation.
         cpus = cpu_list((sysfs / f"devices/system/node/node{node}/cpulist").read_text())[12:]
-        size = min(12, len(cpus) // len(node_ranks))
-        if size < 1:
-            raise ValueError(f"CPU_PIN NUMA node {node} too small after reserving 12 CPUs")
-        blocks = []
-        for start in range(len(cpus) - size + 1):
-            block = cpus[start:start + size]
-            if block[-1] - block[0] == size - 1 and not set(block).intersection(
-                    cpu for previous in blocks for cpu in previous):
-                blocks.append(block)
-                if len(blocks) == len(node_ranks):
-                    break
-        if len(blocks) != len(node_ranks):
-            raise ValueError(f"CPU_PIN NUMA node {node} lacks contiguous CPU blocks")
+        blocks = _cpu_blocks([cpu for cpu in cpus if cpu in allowed], len(node_ranks))
+        if not blocks:
+            warnings.warn(f"CPU_PIN NUMA node {node} has too few allowed CPUs after reserving 12 "
+                          f"for ranks {node_ranks}; disabling CPU pinning for this run",
+                          RuntimeWarning, stacklevel=2)
+            return plan_cpu_pin("off", gpu_uuids, placement, ranks)
         for rank, block in zip(node_ranks, blocks):
             entries[rank] = dict(rank=rank, gpu=gpu_uuids[min(rank, 1) if placement == "pair" else 0],
-                                 numa=node, cpus=block, block_size=size)
+                                 numa=node, cpus=block, block_size=len(block))
     return dict(mode="auto", ranks=entries,
                 spec=";".join(f"{row['cpus'][0]}-{row['cpus'][-1]}" for row in entries))
 
