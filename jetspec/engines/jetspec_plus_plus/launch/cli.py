@@ -126,6 +126,7 @@ def resolve(args):
         args.devices = args.devices.split(',')[0]
     overrides = row['overrides'] + [
         'hardware.placement=' + json.dumps(args.placement),
+        'hardware.cpu_pin=' + json.dumps(args.cpu_pin if args.cpu_pin in ('auto', 'off') else 'explicit'),
         'hardware.devices=' + json.dumps(list(range(len(args.devices.split(','))))),
         'benchmark.count=' + str(args.count), 'benchmark.cap=' + str(args.tokens),
         'benchmark.stop_at_eos=' + str(args.stop_at_eos == 'on').lower()]
@@ -242,7 +243,7 @@ def generate(argv):
                    '--adapter', str(checkpoint / 'adapter'), '--heads-bundle', str(checkpoint / 'calibration'),
                    '--prompts-json', str(prompts), '--count', '1', '--tokens', str(args.max_tokens),
                    '--devices', args.devices, '--dataset', args.dataset, '--output-json', str(output),
-                   '--cache-root', args.cache_root, '--stop-at-eos', 'on']
+                   '--cache-root', args.cache_root, '--stop-at-eos', 'on', '--cpu-pin', args.cpu_pin]
         if args.schedule:
             command += ['--schedule', args.schedule]
         status = main(command)

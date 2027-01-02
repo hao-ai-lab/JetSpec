@@ -85,6 +85,7 @@ def generate_parser():
     _argument(result, 'schedule', choices=tuple((schedule for schedule in SCHEDULES if schedule != 'ar')), help='defaults to the fastest measured one')
     result.add_argument('--max-tokens', type=int, default=2048)
     _argument(result, 'devices', default='0,1', help='two GPUs, as nvidia-smi numbers them')
+    _argument(result, 'cpu-pin', metavar='auto|off|A-B;C-D', help='CPU affinity per rank (default: auto)')
     _argument(result, 'dataset', default='gsm8k', help='calibration entry of the heads')
     _argument(result, 'cache-root', default=os.environ.get('JSPP_CACHE_ROOT') or str(Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'jetspec-plus-plus'), help='persistent compiler cache; the first run compiles for several minutes')
     _argument(result, 'target', help='local target directory (default: the pinned Hugging Face snapshot)')
